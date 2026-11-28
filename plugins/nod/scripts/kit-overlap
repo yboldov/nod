@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""kit-overlap PLAN_FILE | NAME=PATH,PATH ... [--no-branches] [--cap N]
+
+Before launching parallel threads: do the planned tasks touch the same
+files — each other, branches already in work, or the project's hot files
+(CLAUDE.md, '## Hot files')? Prints which tasks may run in parallel and
+which must go into one thread or a queue. Touches nothing.
+
+Planned files come from the task briefs' "Files" lists. Either a file with
+one block per task:
+
+    ## share-link
+    web/index.html
+    web/features/share.js — new
+    ## mirror
+    web/app.js, web/index.html
+
+or arguments `share-link=web/index.html,web/features/share.js`.
+Entries may be files, directories (`db/migrations/`) or globs (`web/*.css`).
+Open branches are compared too (files they changed since leaving the
+default branch); `--no-branches` skips that.
+Exit code 1 when anything overlaps."""
+import os
+import re
+import sys
+import _common  # noqa: F401
+import kitgit as kg
+
+CAP = 3  # code-writing threads per project at once
+HEAD_RE = re.compile(r"^\s*(#{1,4}\s+|task:\s*)(.+?)\s*$", re.I)
+BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+NOTE_RE = re.compile(r"\s+(?:[—–#-]|\()")
+# A path: has a slash or a glob, or is a file name with an extension.
+PATH_RE = re.compile(r"^(?=.*[/*?])[^\s]+$|^[\w.-]*\w\.[A-Za-z0-9]+$")
+
+
+def int_opt(argv, name, default):
+    """Value of `--name N` or `--name=N`; (value, argv without it)."""
+    for i, a in enumerate(argv):
+        if a == name or a.startswith(name + "="):
+            raw = a.split("=", 1)[1] if "=" in a else (argv[i + 1] if i + 1 < len(argv) else "")
+            if not raw.isdigit():
+                raise SystemExit("%s needs a number" % name)
+            rest = argv[:i] + argv[i + (1 if "=" in a else 2):]
+            return int(raw), rest
+    return default, argv
+
+
+def parse_plan(text):
+    tasks, cur = {}, None
+    for raw in text.splitlines():
+        m = HEAD_RE.match(raw)
+        if m:
+            cur = m.group(2).strip().strip("`")
+            tasks.setdefault(cur, [])
+            continue
+        line = BULLET_RE.sub("", raw).strip()
+        line = re.sub(r"^files\s*:\s*", "", line, flags=re.I)
+        line = NOTE_RE.split(" " + line, maxsplit=1)[0].strip()
+        if not line or cur is None:
+            continue
+        for tok in re.split(r"[,\s]+", line):
+            tok = tok.strip("`'\"")
+            if tok and PATH_RE.match(tok):
+                tasks[cur].append(tok)
+    return {k: v for k, v in tasks.items() if v}
+
+
+def common(a_list, b_list):
+    out = []
+    for a in a_list:
+        for b in b_list:
+            if kg.entries_overlap(a, b):
+                out.append(a if len(a) >= len(b) else b)
+    return sorted(set(out))
+
+
+def main(argv):
+    root = kg.toplevel()
+    if not root:
+        print("not a git repository")
+        return 2
+    cap, argv = int_opt(argv, "--cap", CAP)
+    use_branches = "--no-branches" not in argv
+    args = [a for a in argv if not a.startswith("--")]
+    tasks = {}
+    for a in args:
+        if "=" in a and not os.path.isfile(a):
+            name, files = a.split("=", 1)
+            tasks[name] = [f for f in re.split(r"[,\s]+", files) if f]
+        else:
+            try:
+                with open(a, encoding="utf-8") as f:
+                    tasks.update(parse_plan(f.read()))
+            except OSError as e:
+                print("cannot read %s: %s" % (a, e))
+                return 2
+    if not tasks:
+        print(__doc__)
+        return 2
+
+    branches = {}
+    if use_branches:
+        for ref, short, _ in kg.unmerged_branches():
+            files = kg.changed_files(ref)
+            if files:
+                branches[short] = files
+    hot = kg.hot_files(root)
+    print("planned tasks: %d · open branches: %d · hot files in CLAUDE.md: %d"
+          % (len(tasks), len(branches), len(hot)))
+
+    names = list(tasks)
+    edges, bad = {n: set() for n in names}, False
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            c = common(tasks[a], tasks[b])
+            if c:
+                bad = True
+                edges[a].add(b)
+                edges[b].add(a)
+                print("OVERLAP %s × %s: %s" % (a, b, ", ".join(c[:8])))
+    waits = {}
+    for n in names:
+        for br, files in branches.items():
+            c = common(tasks[n], files)
+            if c:
+                bad = True
+                waits.setdefault(n, []).append(br)
+                print("OVERLAP %s × branch %s: %s" % (n, br, ", ".join(c[:8])))
+        h = common(tasks[n], hot)
+        if h:
+            print("HOT     %s touches hot file(s): %s" % (n, ", ".join(h[:8])))
+
+    # Groups of tasks linked by overlaps: each group = one thread or a queue.
+    seen, groups = set(), []
+    for n in names:
+        if n in seen:
+            continue
+        stack, comp = [n], []
+        while stack:
+            x = stack.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            comp.append(x)
+            stack.extend(edges[x] - seen)
+        groups.append(comp)
+    print("suggested:")
+    free = [g[0] for g in groups if len(g) == 1 and g[0] not in waits]
+    if free:
+        print("  parallel: " + ", ".join(free))
+    for g in groups:
+        if len(g) > 1:
+            print("  one thread or a queue: " + " → ".join(g))
+    for n, brs in waits.items():
+        print("  %s: after %s is merged (or in that branch's thread)" % (n, ", ".join(brs)))
+    lanes = len(groups) + len(branches)
+    if lanes > cap:
+        print("  cap: %d lanes (%d task groups + %d open branches) > %d code-writing threads;"
+              " start %d now, the rest wait in the roadmap"
+              % (lanes, len(groups), len(branches), cap, max(cap - len(branches), 0)))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

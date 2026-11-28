@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""kit-check-conflicts [BRANCH ...] [--pairs] — would BRANCH merge cleanly
+into the default branch? Checks in memory (git merge-tree), never touches
+files. Without arguments checks the current branch. One line per branch.
+
+--pairs (for the main session's merge queue): also checks every pair of
+branches against each other (all unmerged branches if none are named) and
+prints a merge order: clean branches with the fewest clashes first, and
+groups of branches that conflict with each other — fold each group into
+one integration branch and resolve once (skill nod:parallel-work).
+Exit code 1 if any branch conflicts with the default branch or (with
+--pairs) with another branch."""
+import sys
+import _common  # noqa: F401
+import kitgit as kg
+
+
+def main(argv):
+    if not kg.toplevel():
+        print("not a git repository")
+        return 2
+    pairs = "--pairs" in argv
+    names = [a for a in argv if not a.startswith("--")]
+    base = kg.base_ref()
+    if pairs and not names:
+        branches = [ref for ref, _, _ in kg.unmerged_branches()]
+    else:
+        branches = names or [kg.current_branch() or "HEAD"]
+    bad = False
+    vs_base = {}
+    for b in branches:
+        c = kg.merge_conflicts(base, b)
+        vs_base[b] = c
+        if c is None:
+            print("%s: cannot check (unknown branch or git older than 2.38)" % b)
+        elif c:
+            bad = True
+            print("%s: CONFLICTS with %s in %d file(s): %s" % (b, base, len(c), ", ".join(c[:15])))
+        else:
+            print("%s: merges cleanly into %s" % (b, base))
+    if not pairs or len(branches) < 2:
+        return 1 if bad else 0
+
+    clash = {b: set() for b in branches}
+    for i, a in enumerate(branches):
+        for b in branches[i + 1:]:
+            c = kg.merge_conflicts(a, b)
+            if c:
+                bad = True
+                clash[a].add(b)
+                clash[b].add(a)
+                print("%s × %s: conflict with each other in %s" % (a, b, ", ".join(c[:8])))
+
+    # Groups of branches linked by mutual conflicts.
+    seen, groups = set(), []
+    for b in branches:
+        if b in seen or not clash[b]:
+            continue
+        stack, comp = [b], []
+        while stack:
+            x = stack.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            comp.append(x)
+            stack.extend(clash[x] - seen)
+        groups.append(sorted(comp))
+    solo = [b for b in branches if not clash[b]]
+    order = sorted(solo, key=lambda b: (bool(vs_base[b]), vs_base[b] is None, b))
+    print("merge order (one at a time; after each merge update the rest, e.g. GitHub 'Update branch'):")
+    n = 0
+    for b in order:
+        n += 1
+        note = "" if vs_base[b] == [] else "  (conflicts with %s: resolve first)" % base
+        print("  %d. %s%s" % (n, b, note))
+    for g in groups:
+        n += 1
+        print("  %d. integration branch for: %s — they conflict with each other; "
+              "merge them into one branch, resolve once, then merge that" % (n, " + ".join(g)))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

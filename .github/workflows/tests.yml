@@ -1,0 +1,57 @@
+name: Plugin tests
+
+on:
+  pull_request:
+    paths:
+      - "plugins/**"
+      - "tests/**"
+      - ".github/workflows/**"
+  push:
+    branches: [main]
+    paths:
+      - "plugins/**"
+      - "tests/**"
+      - ".github/workflows/**"
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# GitHub runners (Windows especially) default to an encoding without Cyrillic.
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  ubuntu:
+    name: Tests (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        run: python -m unittest discover -s tests
+
+  windows:
+    # Windows runs on pull requests only.
+    name: Tests (Windows)
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        shell: bash
+        run: python -m unittest discover -s tests

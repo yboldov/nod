@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""kit-status [--fetch] [--all] — one compact table of this repository:
+current branch and uncommitted files, then every branch not yet merged
+into the default branch: commits ahead/behind, age of the last commit,
+shared files touched (rule 15) and whether it would conflict.
+--fetch runs `git fetch --prune` first; --all shows more than 15 branches.
+Use it instead of running many git commands by hand."""
+import subprocess
+import sys
+import _common  # noqa: F401
+import kitgit as kg
+
+
+def merge_conflicts(base, branch):
+    p = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                        base, branch], capture_output=True, text=True)
+    if p.returncode == 0:
+        return "no"
+    if p.returncode == 1:
+        n = len([x for x in p.stdout.splitlines()[1:] if x])
+        return "YES (%d)" % n
+    return "?"
+
+
+def main(argv):
+    root = kg.toplevel()
+    if not root:
+        print("not a git repository")
+        return 2
+    if "--fetch" in argv:
+        subprocess.run(["git", "fetch", "--prune", "--quiet", "origin"], capture_output=True)
+    base = kg.base_ref()
+    cur = kg.current_branch() or "(detached)"
+    dirty = [x for x in kg.git("status", "--porcelain").splitlines() if x]
+    print("repo: %s   default: %s   current: %s   uncommitted files: %d"
+          % (root.rsplit("/", 1)[-1], base, cur, len(dirty)))
+    if dirty:
+        print("  " + ", ".join(x[3:] for x in dirty[:10]) + (" ..." if len(dirty) > 10 else ""))
+
+    refs = kg.git("for-each-ref", "--sort=-committerdate",
+                  "--format=%(refname:short)\t%(committerdate:relative)",
+                  "refs/heads", "refs/remotes/origin").splitlines()
+    seen, rows = set(), []
+    default = kg.default_branch()
+    for line in refs:
+        name, age = line.split("\t", 1)
+        short = name[len("origin/"):] if name.startswith("origin/") else name
+        if short in (default, "HEAD", "origin") or short in seen:
+            continue
+        seen.add(short)
+        counts = kg.git("rev-list", "--left-right", "--count", base + "..." + name).split()
+        if len(counts) != 2:
+            continue
+        behind, ahead = int(counts[0]), int(counts[1])
+        if ahead == 0:
+            continue  # already merged
+        mb = kg.git("merge-base", base, name).strip()
+        changed = kg.git("diff", "--name-only", mb, name).splitlines() if mb else []
+        shared = [p for p in changed if (kg.is_shared(p) or kg.is_frozen(p))]
+        rows.append((short if name.startswith("origin/") else name + " (local)", ahead, behind, age,
+                     ", ".join(shared) or "-", merge_conflicts(base, name)))
+    if not rows:
+        print("no unmerged branches")
+        return 0
+    limit = None if "--all" in argv else 15
+    print("unmerged branches (newest first): branch | ahead | behind | last commit | shared files | conflicts")
+    for r in rows[:limit]:
+        print("  %s | %d | %d | %s | %s | %s" % r)
+    if limit and len(rows) > limit:
+        print("  ... %d more (use --all)" % (len(rows) - limit))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

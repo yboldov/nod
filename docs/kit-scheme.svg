@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 470" font-family="Golos Text, Arial, sans-serif">
+  <rect width="900" height="470" fill="#f6f5f0"/>
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#405e4a"/></marker></defs>
+  <rect x="300" y="24" width="300" height="96" rx="14" fill="#fff" stroke="#405e4a" stroke-width="2"/>
+  <text x="450" y="56" text-anchor="middle" font-size="18" font-weight="700" fill="#303d34">Repository yboldov/nod</text>
+  <text x="450" y="80" text-anchor="middle" font-size="14" fill="#6f776d">plugin: rules, the decision-page skill,</text>
+  <text x="450" y="99" text-anchor="middle" font-size="14" fill="#6f776d">hooks and helper scripts</text>
+  <line x1="450" y1="120" x2="450" y2="176" stroke="#405e4a" stroke-width="2" marker-end="url(#a)"/>
+  <text x="462" y="153" font-size="13" fill="#6f776d">added once</text>
+  <rect x="270" y="180" width="360" height="80" rx="14" fill="#eef3ea" stroke="#405e4a" stroke-width="2"/>
+  <text x="450" y="212" text-anchor="middle" font-size="18" font-weight="700" fill="#303d34">Your claude.ai account</text>
+  <text x="450" y="236" text-anchor="middle" font-size="14" fill="#6f776d">claude.ai/customize/plugins · plugin enabled</text>
+  <line x1="350" y1="260" x2="150" y2="340" stroke="#405e4a" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="450" y1="260" x2="450" y2="340" stroke="#405e4a" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="550" y1="260" x2="750" y2="340" stroke="#405e4a" stroke-width="2" marker-end="url(#a)"/>
+  <text x="450" y="300" text-anchor="middle" font-size="13" fill="#6f776d">loads at the start of every session</text>
+  <g font-size="16" font-weight="700" fill="#303d34" text-anchor="middle">
+    <rect x="30" y="344" width="240" height="100" rx="14" fill="#fff" stroke="#c9ccc0"/><text x="150" y="378">Cloud sessions</text>
+    <rect x="330" y="344" width="240" height="100" rx="14" fill="#fff" stroke="#c9ccc0"/><text x="450" y="378">This computer</text>
+    <rect x="630" y="344" width="240" height="100" rx="14" fill="#fff" stroke="#c9ccc0"/><text x="750" y="378">Your server</text>
+  </g>
+  <g font-size="13" fill="#6f776d" text-anchor="middle">
+    <text x="150" y="402">any repository,</text><text x="150" y="420">nothing to set up</text>
+    <text x="450" y="402">Claude Code and the app,</text><text x="450" y="420">same account sign-in</text>
+    <text x="750" y="402">claude auth login, same</text><text x="750" y="420">account (not an API key)</text>
+  </g>
+</svg>

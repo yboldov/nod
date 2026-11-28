@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""kit-hotspots [--last N] [--top N] [--claude-md]
+
+Hot files: the files most changes in this project touch. Looks at the last
+N changes that landed on the default branch (each merged PR or direct
+commit counts once; default 40) and at the branches in work now. Files
+touched by many changes conflict whenever threads run in parallel.
+Prints a table with a suggested fix per file kind (skill
+`nod:parallel-work`, "Patterns"). --claude-md prints a ready
+'## Hot files' block for the project's CLAUDE.md. Touches nothing."""
+import re
+import sys
+import _common  # noqa: F401
+import kitgit as kg
+
+SKIP = set(kg.SHARED_FILES) | set(kg.FROZEN_FILES) | {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+                               "Cargo.lock", "go.sum"}
+
+HINTS = [
+    (re.compile(r"(^|/)(package|plugin|marketplace|manifest|pyproject|Cargo)\.(json|toml)$", re.I),
+     "version/manifest field: every branch bumps it; let the main session bump it once after merging"),
+    (re.compile(r"(^|/)(migrations?|migrate)/", re.I),
+     "numbered migrations clash: name by timestamp (20261124_1530_name.sql) or number at merge"),
+    (re.compile(r"(^|/)(lang|locales?|i18n|translations?)/", re.I),
+     "one strings file for all: strings per feature (lang/en/<feature>.js) or a sorted one-line-per-key file"),
+    (re.compile(r"\.(md|mdx|rst|txt)$", re.I),
+     "shared doc: per-feature file docs/features/<topic>.md; the shared doc keeps a link, main session edits it after merge"),
+    (re.compile(r"\.(html?|vue|svelte|jsx|tsx)$", re.I),
+     "shared markup: each feature in its own file/component, mounted from a sorted list"),
+    (re.compile(r"\.(css|scss|less)$", re.I),
+     "shared stylesheet: styles per feature (<feature>.css) imported from a list"),
+    (re.compile(r"(^|/)(index|main|app|server|worker|routes?|router)\.[a-z]+$", re.I),
+     "entry point / registry: features register via a sorted manifest, one line each, or one file per feature"),
+    (re.compile(r"(^|/)scripts?/", re.I),
+     "shared script: per-feature config/list file the script reads"),
+]
+
+
+def hint(path):
+    for rx, text in HINTS:
+        if rx.search(path):
+            return text
+    return "split by feature, or register features through a sorted one-line-per-feature list"
+
+
+def landed_changes(base, last):
+    """Files per change on the default branch's first-parent line."""
+    out = kg.git("log", "--first-parent", "-m", "--name-only", "--format=@@%H",
+                 "-n", str(last), base)
+    changes, cur = [], None
+    for line in out.splitlines():
+        if line.startswith("@@"):
+            cur = set()
+            changes.append(cur)
+        elif line.strip() and cur is not None:
+            cur.add(line.strip())
+    return changes
+
+
+def main(argv):
+    if not kg.toplevel():
+        print("not a git repository")
+        return 2
+
+    def opt(name, default):
+        for i, a in enumerate(argv):
+            if a == name or a.startswith(name + "="):
+                raw = a.split("=", 1)[1] if "=" in a else (argv[i + 1] if i + 1 < len(argv) else "")
+                if not raw.isdigit() or int(raw) < 1:
+                    raise SystemExit("%s needs a positive number" % name)
+                return int(raw)
+        return default
+    last, top = opt("--last", 40), opt("--top", 12)
+    base = kg.base_ref()
+    changes = landed_changes(base, last)
+    counts = {}
+    for files in changes:
+        for f in files:
+            if f not in SKIP:
+                counts[f] = counts.get(f, 0) + 1
+    now, open_branches = {}, kg.unmerged_branches()
+    for ref, _, _ in open_branches:
+        for f in kg.changed_files(ref):
+            if f not in SKIP:
+                now[f] = now.get(f, 0) + 1
+    if not changes:
+        print("no history on %s" % base)
+        return 0
+    # Hot = touched by at least 3 landed changes and by ≥ 15% of them,
+    # or by 2+ branches in work right now.
+    min_hits = max(3, round(len(changes) * 0.15))
+    rows = sorted(set(counts) | set(now), key=lambda f: (-(now.get(f, 0) * 3 + counts.get(f, 0)), f))
+    rows = [f for f in rows if counts.get(f, 0) >= min_hits or now.get(f, 0) >= 2][:top]
+    print("last %d changes on %s · %d branches in work · hot = in ≥%d changes or in ≥2 branches now"
+          % (len(changes), base, len(open_branches), min_hits))
+    if not rows:
+        print("no hot files")
+        return 0
+    if "--claude-md" in argv:
+        print()
+        print("## Hot files")
+        print("Most tasks touch these; two threads must not edit one at the same time")
+        print("(skill `nod:parallel-work`). Found by `kit-hotspots`.")
+        for f in rows:
+            print("- `%s` — %s" % (f, hint(f)))
+        return 0
+    print("changes | branches now | file | suggested fix")
+    for f in rows:
+        print("  %3d | %d | %s | %s" % (counts.get(f, 0), now.get(f, 0), f, hint(f)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

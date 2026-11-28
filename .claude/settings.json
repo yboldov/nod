@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__github__merge_pull_request"
+    ]
+  },
+  "extraKnownMarketplaces": {
+    "nod": {
+      "source": {
+        "source": "github",
+        "repo": "yboldov/nod"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "nod@nod": true
+  }
+}

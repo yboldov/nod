@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Decision page</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="wrap" id="app"><p class="note">Loading…</p></div>
+<div id="lb" class="lb" hidden role="dialog" aria-modal="true" aria-label="Enlarged picture">
+  <div class="lb-bar"><span id="lbCap" class="lb-cap"></span><button id="lbOut" type="button" aria-label="Zoom out">−</button><button id="lbFit" type="button" aria-label="Fit to screen">⤢</button><button id="lbIn" type="button" aria-label="Zoom in">+</button><button id="lbClose" type="button" aria-label="Close">×</button></div>
+  <div id="lbView" class="lb-view"><img id="lbImg" alt=""></div>
+  <div id="lbNav" class="lb-nav"><button id="lbPrev" type="button" aria-label="Previous picture">‹</button><button id="lbNext" type="button" aria-label="Next picture">›</button></div>
+</div>
+<div id="ed" class="ed" hidden role="dialog" aria-modal="true" aria-label="Annotate the screenshot">
+  <div class="ed-tools">
+    <button type="button" data-tool="arrow" aria-pressed="true">Arrow</button>
+    <button type="button" data-tool="circle" aria-pressed="false">Circle</button>
+    <button type="button" data-tool="pen" aria-pressed="false">Pen</button>
+    <button type="button" id="edUndo">Undo</button>
+  </div>
+  <div class="ed-stage"><canvas id="edCanvas"></canvas></div>
+  <p id="edErr" class="errline" style="padding:0 12px"></p>
+  <div class="ed-acts">
+    <button type="button" class="btn plain" id="edCancel">Cancel</button>
+    <button type="button" class="btn plain" id="edPlain">No marks</button>
+    <button type="button" class="btn solid" id="edDone">Done</button>
+  </div>
+  <div id="edAsk" class="ed-ask" hidden role="alertdialog" aria-label="Leave without saving?">
+    <p>Leave without saving? The marks will be lost.</p>
+    <div><button type="button" class="btn solid" id="edStay">Stay</button><button type="button" class="btn plain" id="edLeave">Leave</button></div>
+  </div>
+</div>
+<div id="toast" class="toast" role="alert" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

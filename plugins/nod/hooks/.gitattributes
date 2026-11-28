@@ -1,0 +1,2 @@
+# Windows checkouts must keep LF in shell scripts, or `sh` cannot run them.
+*.sh text eol=lf

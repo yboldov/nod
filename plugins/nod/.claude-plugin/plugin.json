@@ -1,0 +1,9 @@
+{
+  "name": "nod",
+  "version": "1.1.0",
+  "description": "Working rules for Claude across projects, decision pages, git checks and helper scripts",
+  "author": {
+    "name": "yboldov"
+  },
+  "repository": "https://github.com/yboldov/nod"
+}

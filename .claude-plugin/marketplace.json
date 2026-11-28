@@ -1,0 +1,16 @@
+{
+  "name": "nod",
+  "description": "Rules and tools for working with Claude across projects",
+  "owner": {
+    "name": "yboldov"
+  },
+  "plugins": [
+    {
+      "name": "nod",
+      "source": "./plugins/nod",
+      "description": "Working rules (decision pages, no answer — no work, review before merge) and the decision-page skill",
+      "version": "1.1.0",
+      "renamed_from": "workflow-kit"
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""kit-shared-lines [BRANCH] [--restore] — shared files (roadmap, backlog...) edited in BRANCH (default: current branch), relative to
+where it left the default branch. Prints the added lines per file, ready
+to send to the main session (rule 15).
+--restore (current branch only): puts those files back to the version
+the branch started from (merge-base), so the branch no longer changes
+them; then commit them."""
+import sys
+import _common  # noqa: F401
+import kitgit as kg
+
+
+def main(argv):
+    if not kg.toplevel():
+        print("not a git repository")
+        return 2
+    restore = "--restore" in argv
+    args = [a for a in argv if not a.startswith("--")]
+    cur = kg.current_branch()
+    branch = args[0] if args else (cur or "HEAD")
+    base = kg.base_ref()
+    mb = kg.git("merge-base", base, branch).strip()
+    if not mb:
+        print("cannot find where %s left %s" % (branch, base))
+        return 2
+    files = [p for p in kg.git("diff", "--name-only", mb, branch).splitlines() if kg.is_shared(p)]
+    if not files:
+        print("%s: no shared files changed" % branch)
+        return 0
+    added = kg.added_lines(kg.git("diff", "-U0", "--no-color", mb, branch, "--", *files))
+    for path in files:
+        lines = [x for x in added.get(path, []) if x.strip()]
+        print("=== %s — %d added line(s)" % (path, len(lines)))
+        for x in lines:
+            print(x)
+    if restore:
+        if branch not in (cur, "HEAD"):
+            print("--restore works only on the current branch")
+            return 2
+        kg.git("checkout", mb, "--", *files, check=True)
+        print("restored to the branch start (%s): %s — now commit them" % (mb[:8], ", ".join(files)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
