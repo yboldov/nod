@@ -11,11 +11,10 @@ merges its own PR on the user's card after `kit-check-conflicts`, and tells
 any open thread whose branch would now conflict. Two threads that keep
 conflicting are folded into one thread by the coordinator.
 
-Why: in Petlya 9 threads ran at once and all edited the same files
-(`web/index.html`, `app.js`, `lang/en.js`, `worker/index.mjs`, shared
-docs, migration numbers). Each merge broke the other branches; each
-thread re-merged main, waited minutes for CI, and by then another PR had
-merged — a loop (one branch re-merged main 3 times).
+Why: when many threads edit the same files (entry points, string files,
+shared docs, migration numbers), each merge breaks the other branches;
+each thread re-merges main and waits for CI while another PR merges —
+a loop.
 
 Conflicts are caught in three places; the earlier, the cheaper:
 before launching threads, while working, and when merging.

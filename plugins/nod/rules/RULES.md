@@ -26,22 +26,26 @@ Process details: skill `nod:workflow`. Asking questions: skill
    A page holds at most 5 open questions: a
    sixth means the topic has grown, so stop and re-scope it (rule 19).
 4. No answer, no work: do nothing on an open question and stop work already
-   started on it. Subagents continue only approved work and review fixes.
+   started on it; work the answer cannot change goes on. Subagents continue only approved work and review fixes.
    Don't spend tokens on work that may have to be redone.
-5. The project's main session is a dispatcher: it keeps the roadmap
-   (`docs/ROADMAP.md`), sorts new ideas, hands topics to threads and only
-   does small things itself. A topic with several steps or its own questions
-   gets its own thread; that thread publishes the topic's decision page.
+5. The project's main session keeps the roadmap (`docs/ROADMAP.md`), sorts
+   new ideas and runs the merge queue. Give a topic its own thread when it
+   is sizeable and can run on its own (its own branch, its own questions
+   for the user, work that would crowd the main session's context); a
+   topic of a handful of steps the main session does itself. A topic's
+   thread publishes that topic's decision page.
 6. Model by stage: `opus` writes the brief, the plan, questions and the
    pre-PR review; `sonnet` executes a written plan and runs the main
    session; `haiku` searches and reads. The brief names the execution
-   model. Details: skill `nod:workflow`.
+   model. These are defaults: a session may deviate and say why (e.g. do
+   a short search itself). Details: skill `nod:workflow`.
 7. UI changes: mockup on a decision page first, code after.
 8. Before code reaches the default branch (every PR with code; a direct
-   commit): one review by a subagent at medium strictness, once per
-   diff; fix what it finds. A small change (≤20 code lines or texts)
-   the session reviews itself ("checked myself"), unless it touches access,
-   keys, login, server settings, kit hooks or deletes data.
+   commit): a change that touches access, keys, login, server settings,
+   kit hooks or deletes data gets one review by a subagent at medium
+   strictness, once per diff; fix what it finds. Any other change the
+   session reviews itself: re-reads its diff and runs the tests
+   ("checked myself").
 9. Open a PR only when the user asks. PR and merge questions are buttons, never
    words (AskUserQuestion: "Open PR and merge right away" / "Open PR" /
    "Not now"; "Merge" / "Not now"); pressing "Merge" equals the
@@ -71,14 +75,12 @@ Process details: skill `nod:workflow`. Asking questions: skill
     lines. Decision and incident logs are one file per entry, written by
     the thread in its branch; `docs/DECISIONS.md` and `docs/INCIDENTS.md`
     are frozen archives.
-16. Save tokens: for git overviews use the plugin's scripts (`kit-status`,
-    `kit-check-conflicts`, `kit-shared-lines`; they live in the nod
-    scripts directory printed at session start, run as
-    `python3 <that dir>/kit-status`; if the path is lost, find it with
-    `find / -type d -path "*nod*/scripts" 2>/dev/null`) instead of many git commands;
-    call tools with filters and small limits (`list_sessions` with
-    `mine: true` and a limit, no `git diff` across old branches). Pick the
-    model by the stage (rule 6).
+16. The plugin's scripts give compact git overviews across branches
+    (`kit-status`, `kit-check-conflicts`, `kit-shared-lines`). They live in
+    the nod scripts directory printed at session start (run as
+    `python3 <that dir>/kit-status`; if the path is lost:
+    `find / -type d -path "*nod*/scripts" 2>/dev/null`). Listing tools are
+    cheaper with filters and small limits.
 17. Mistakes are logged, not hidden: when something went wrong and needed
     a fix, tell the user plainly at once and write
     `docs/incidents/YYYY-MM-DD-<slug>.md` in the topic branch.
@@ -87,10 +89,11 @@ Process details: skill `nod:workflow`. Asking questions: skill
     5 MB. Fix the cause; never bypass a gate (`KIT_ALLOW=`) without
     the user's explicit permission. Project checks (CI): skill
     `nod:quality-gates`.
-19. A task goes: explore → task brief and questions on the decision page →
-    plan file and mockups → helpers → verification with evidence for each
-    "done when" item before the PR buttons. Stops for the user before
-    work: one for a small task, two for a large one; then the PR buttons.
+19. Before work on a task starts, the user approves its brief (goal, out
+    of scope, "done when") and answers its questions on the decision page:
+    one stop for a small task; a large one gets a second stop for the plan
+    and mockups. How to do the work is yours to plan. Before the PR
+    buttons, show evidence for each "done when" item.
     A question or a chat that turns into work (something to build or
     change) gets its brief with "Out of scope" before the work starts. A
     request that widens an open task ("do everything", a new sub-topic) is a
@@ -105,7 +108,7 @@ Process details: skill `nod:workflow`. Asking questions: skill
     merges one PR at a time, updates the other branches itself and folds
     branches that conflict with each other into one integration branch.
     Details: skill `nod:parallel-work`.
-21. Context limit (threads and the main session): at about 300k tokens,
+21. Context limit (threads and the main session): at about 500k tokens,
     only right after a finished step, a thread sends a handoff note to the
     main session, which starts a fresh thread with it; never mid-step, and
     not when little work is left. The main session at that size writes its

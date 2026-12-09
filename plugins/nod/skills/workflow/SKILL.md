@@ -22,14 +22,17 @@ a Claude Code Project: a coordinator in the project chat and one thread
 per topic), read `projects.md` in this folder: it holds the roles, requests
 for the user, PR and merge, logs and context rules for that mode. Otherwise
 read `standalone.md`: roles of a main session and its threads, shared
-files with one writer, PR buttons, "merge it", handoff at 300k tokens. The
+files with one writer, PR buttons, "merge it", handoff at 500k tokens. The
 sections below apply in both modes.
 
-**Subagents** (Agent tool) — for searching, reading many files, summaries,
-review. They return conclusions, not file contents. Prompts in English.
-- Search, reading, summaries: light model, `model: "haiku"`.
-- Writing code: the brief's execution model; brief, plan and pre-PR
-  review: `opus` (see "Model by stage" below).
+**Subagents** (Agent tool) each start from zero: a subagent re-reads what
+it needs and you then read its report. Use one when that pays: a wide
+search or reading across many files where only the conclusion matters,
+independent parts that can run in parallel, the pre-PR review. A lookup
+of a few tool calls you do yourself. They return conclusions, not file
+contents. Prompts in English.
+- Model: `haiku` for search, reading and summaries; the brief's execution
+  model for code; `opus` for the pre-PR review (see "Model by stage").
 - A subagent continues only approved work and review fixes.
 
 ## Roadmap `docs/ROADMAP.md`
@@ -78,22 +81,20 @@ questions or answers not yet in the log.
 
 ## Review before the default branch
 
-Before code reaches the default branch: one review by a subagent at
-medium strictness (the `code-review` skill at `medium` if available,
-otherwise a reviewer agent asked to "find bugs in this branch's
-changes"). Fix what it finds; anything debatable becomes a question on
-a decision page. This covers every PR with code and also projects that
-commit code straight to the default branch (e.g. server settings in
-infra): there, do the work on a branch, get it reviewed, and only then
-put it on the default branch.
-**Small changes are reviewed by the session itself**. Small means at most 20 changed
-lines of code, or only texts and docs. The session re-reads its own
+This covers every PR with code and also projects that commit code
+straight to the default branch (e.g. server settings in infra): there,
+do the work on a branch, review it, and only then put it on the default
+branch.
+**Sensitive changes get one review by a subagent at medium strictness,
+whatever their size:** access rights, keys and secrets, login, server
+settings, the kit's hooks and gates, deleting data. Use the
+`code-review` skill at `medium` if available, otherwise a reviewer agent
+asked to "find bugs in this branch's changes". Fix what it finds;
+anything debatable becomes a question on a decision page. When unsure
+whether a change is sensitive, use the subagent. Never review the same
+diff twice: a second review is only for new changes made after the first.
+**Every other change the session reviews itself:** it re-reads its own
 diff, runs the tests and writes "checked myself" in the step report.
-**Sensitive changes always get the subagent, whatever their size:**
-access rights, keys and secrets, login, server settings, the kit's
-hooks and gates, deleting data. When unsure whether a change is small
-or sensitive, use the subagent. Never review the same diff twice: a
-second review is only for new changes made after the first.
 
 ## Incident log, `docs/incidents/`
 
@@ -137,9 +138,10 @@ keep outputs short.
 branches (use `kit-status`); `add_repo` only for a repository the task
 needs. Don't read large files whole — search (`Grep`, partial reads).
 
-**Model by stage**.
-- `opus`: the task brief, the plan and the questions to the user; the review
-  before a PR; execution only for tasks with real uncertainty (e.g. image
+**Model by stage** (defaults: a session may deviate when it pays, e.g. do
+a short search itself, and says why).
+- `opus`: the task brief, the plan and the questions to the user; the
+  subagent review of sensitive changes; execution only for tasks with real uncertainty (e.g. image
   recognition, PDF import, non-trivial canvas geometry) — and then the
   brief says why.
 - `sonnet`: executing a written plan (forms, pages, texts, small server
@@ -156,12 +158,8 @@ needs. Don't read large files whole — search (`Grep`, partial reads).
   coordinator's, so every thread would run on its model. Recommend that
   the user sets the project's default model for new threads to Sonnet in the
   project settings.
-- Trial: the next 3–4 execution threads in Petlya run on `sonnet`. Compare
-  with `opus` threads: reviewer findings, rework after the user's comments,
-  cost. If clearly worse, go back to `opus`. The user accepts the risk.
 
 **Other habits.**
-- Broad searches go to a `haiku` subagent; keep only its conclusion.
 - Don't work on open questions.
 - Waiting for something: end the turn and let the event wake you; never
   sleep-poll.

@@ -41,18 +41,18 @@ wins. Details: the Projects parts of skills `nod:workflow` and
 8. Model by stage: `opus` writes the brief, plan, questions and the pre-PR
    review; `sonnet` executes a written plan, runs routine threads and the
    coordinator; `haiku` subagents search and read. Plan and execution are
-   separate threads. A thread may propose a model switch to the user when the
+   separate threads. Defaults: deviate when it pays and say why. A thread may propose a model switch to the user when the
    task is harder or simpler than its model; switch only after their yes.
    `start_thread` takes full IDs (`claude-opus-5-5`, `claude-sonnet-5-5`,
    `claude-haiku-5-5`); on refusal retry with the full ID, never call a
    model unavailable. Always pass a model (omitted = the coordinator's).
-9. Task path: explore, brief with "Out of scope", real questions only, plan
-   file, work, verification with evidence for each "done when". UI:
+9. Task: brief with "Out of scope", real questions only, plan file; the
+   method is yours; evidence for each "done when" at the end. UI:
    mockup on a nod page first. Skill `nod:task-flow`.
-10. Before code reaches the default branch: one subagent review at medium
-    strictness per diff; fix what it finds. Small changes (≤20 code lines,
-    or texts) the session reviews itself ("checked myself"), unless they touch
-    access, keys, login, server settings, kit hooks or delete data.
+10. Before code reaches the default branch: changes touching access, keys,
+    login, server settings, kit hooks or deleting data get one subagent
+    review at medium strictness per diff; fix what it finds. Others the
+    session reviews itself, with tests ("checked myself").
 11. PR: when the branch is verified and reviewed, the thread opens its PR
     itself, watches it and fixes checks, then asks on a decision card
     "Merge PR #N?" ("Merge" / "Not now"). Merge only after "Merge" or
@@ -65,9 +65,8 @@ wins. Details: the Projects parts of skills `nod:workflow` and
     a nod page once answers are recorded and the work is done; say so.
 13. Never remove anything silently. Secrets, keys, passwords and email
     addresses never go into a repository. Lasting facts go to project memory.
-14. Save tokens: `kit-*` scripts (directory printed below) instead of many
-    git commands; filtered calls with small limits; broad searches to a
-    `haiku` subagent. Parallel threads: skill `nod:parallel-work`.
+14. `kit-*` scripts (directory printed below) give compact git overviews;
+    listing calls are cheaper filtered, with small limits. Parallel threads: skill `nod:parallel-work`.
 15. Gates: hooks block conflict markers, keys, shared files in a topic
     branch, files over 5 MB, and autosave drafts on `claude/*` branches.
     Fix the cause; never bypass (`KIT_ALLOW=`) without the user's permission.
@@ -75,7 +74,7 @@ wins. Details: the Projects parts of skills `nod:workflow` and
     reaches you, the full result goes in your thread reply.
 17. Not in Projects: sessions made by another session, messages to a main
     session, PR buttons in a main session, the project copy of the skills, handoff at
-    300k tokens. A Remote Control session started from a thread does not
+    500k tokens. A Remote Control session started from a thread does not
     see this mode: its instructions must say "Projects mode: follow
     rules/PROJECTS.md of the nod plugin".
 18. Main chat content: post only what waits on the user

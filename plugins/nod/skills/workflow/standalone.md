@@ -18,9 +18,10 @@ economy) apply here too.
   `kit-overlap`; overlapping tasks go to one thread or wait. At most 3
   code-writing threads per project (skill `nod:parallel-work`).
 
-**A thread is one topic.** Create a separate thread when a topic has
-several steps or its own questions for the user. Small fixes and
-clarifications stay in the main session.
+**A thread is one topic.** Create a separate thread for a topic that is
+sizeable and can run on its own (its own branch, its own questions for
+the user, work that would crowd the main session's context). Small fixes
+and clarifications stay in the main session.
 - Create it with `create_session` (server `claude-code-remote`): a clear
   `title` ("Project: topic"), the repository (`source_url`), and a `prompt`
   in English with everything needed: the task, what is already decided,
@@ -28,19 +29,14 @@ clarifications stay in the main session.
   to the user goes on a decision page (skill nod:decision-pages); no
   answer, no work".
   Always add this line: "Your container may lack the nod plugin
-  (a known Claude Code bug for sessions created by another session). Then
-  the same skills come from the project's copy in `.claude/skills`, named
-  without the prefix: `decision-pages`, `workflow`, `task-flow` instead of
-  `nod:decision-pages` and so on; the rules are in
-  `.claude/nod/RULES.md`. Check with the Skill tool which name
-  works and use it. If neither `nod:decision-pages` nor
-  `decision-pages` works, STOP: do not make a decision page by hand, do
-  not copy another page; send the main session one message saying the
-  skills are missing and wait." A hand-made page has no "Done" button
-  and the answers get lost. The page command
-  `nod.py` lives in that skill's folder and needs a key: if
-  `nod.py check` fails, follow the skill's "When the service can't be
-  reached".
+  (a known Claude Code bug for sessions created by another session).
+  Check with the Skill tool that `nod:decision-pages` works. If it does
+  not, STOP: do not make a decision page by hand, do not copy another
+  page; send the main session one message saying the skills are missing
+  and wait." A hand-made page has no "Done" button and the answers get
+  lost. The page command `nod.py` lives in that skill's folder and needs
+  a key: if `nod.py check` fails, follow the skill's "When the service
+  can't be reached".
 - A thread created by another session may start without the plugin (no
   skills). Then the main session publishes the thread's decision pages
   itself.
@@ -74,7 +70,7 @@ clarifications stay in the main session.
 Files every topic writes to — the roadmap and backlogs
 (`docs/ROADMAP.md`, `BACKLOG.md`, a design decisions file and the like)
 — break merges when two branches append to them. The decision and
-incident logs are not among them: since 2026-11-27 they are one file per
+incident logs are not among them: they are one file per
 entry (`docs/decisions/`, `docs/incidents/`), written by the thread in
 its own branch; the old `docs/DECISIONS.md` and `docs/INCIDENTS.md` are
 frozen archives that no topic branch may edit. For the shared files:
@@ -166,13 +162,13 @@ new main session starts by reading it.
 
 **Context limit for the main session.** The same limit applies to the
 main session. At about
-300k tokens, at a step boundary, it writes its handoff note at the top of
+500k tokens, at a step boundary, it writes its handoff note at the top of
 "In progress" in `docs/ROADMAP.md` and tells the user in one line that it is time
 to start a fresh main session. A main session that finds itself writing
 the code of a large topic stops and hands that topic to a thread.
 
 **Context limit for threads.** A thread whose context has reached about
-300k tokens hands its work over to a fresh thread, but only at a step
+500k tokens hands its work over to a fresh thread, but only at a step
 boundary: right after it finished a step (for example, made a commit),
 never in the middle of one. If little work remains before the task ends,
 the thread finishes it itself and does not hand over. The handover goes
@@ -189,6 +185,6 @@ like this:
 
 Known downsides, said plainly: the new thread knows only the note; the
 handover itself costs tokens; the thread can only estimate its own size
-roughly, so "about 300k" is a guide, not an exact line. The limit was higher
-until 2026-11-27; it was lowered because every request re-reads the
-whole context, so a request costs in proportion to the context size.
+roughly, so "about 500k" is a guide, not an exact line. The limit is set
+by cost: every request re-reads the whole context, so a request costs in
+proportion to the context size.

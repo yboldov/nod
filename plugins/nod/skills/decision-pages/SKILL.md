@@ -65,10 +65,9 @@ user for them.
 
 
 `nod.py` is in the skill's folder: `${CLAUDE_SKILL_DIR}`; if that is not
-substituted, `${CLAUDE_PLUGIN_ROOT}/skills/decision-pages/`, or in a session
-without the plugin the project's copy `.claude/skills/decision-pages/`
-(in the nod repository itself there is no project copy: the file is
-`plugins/nod/skills/decision-pages/nod.py`).
+substituted, `${CLAUDE_PLUGIN_ROOT}/skills/decision-pages/`. In the nod
+repository itself the file is `plugins/nod/skills/decision-pages/nod.py`.
+Projects keep no copy of it (rule 24).
 Python 3.9+, standard library only. Run it as `python3 <folder>/nod.py …`;
 on Windows as `python <folder>\nod.py …` or `py -3 <folder>\nod.py …`.
 
@@ -128,7 +127,7 @@ grown: stop, split it (a new topic gets its own brief and page, skill
 ## Main rule: no answer, no work
 
 - Until a question is answered, don't start work on it, and stop work
-  already started. Subagents continue only approved work and review fixes.
+  already started; work the answer cannot change goes on. Subagents continue only approved work and review fixes.
 - Don't spend tokens on work that may have to be redone.
 - UI changes: mockup on the page first, code after.
 
