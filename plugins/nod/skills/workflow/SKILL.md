@@ -22,7 +22,7 @@ a Claude Code Project: a coordinator in the project chat and one thread
 per topic), read `projects.md` in this folder: it holds the roles, requests
 for the user, PR and merge, logs and context rules for that mode. Otherwise
 read `standalone.md`: roles of a main session and its threads, shared
-files with one writer, PR buttons, "merge it", handoff at 300k tokens. The
+files with one writer, PR buttons, "merge it", handoff at 500k tokens. The
 sections below apply in both modes.
 
 **Subagents** (Agent tool) each start from zero: a subagent re-reads what
@@ -81,22 +81,20 @@ questions or answers not yet in the log.
 
 ## Review before the default branch
 
-Before code reaches the default branch: one review by a subagent at
-medium strictness (the `code-review` skill at `medium` if available,
-otherwise a reviewer agent asked to "find bugs in this branch's
-changes"). Fix what it finds; anything debatable becomes a question on
-a decision page. This covers every PR with code and also projects that
-commit code straight to the default branch (e.g. server settings in
-infra): there, do the work on a branch, get it reviewed, and only then
-put it on the default branch.
-**Small changes are reviewed by the session itself**. Small means at most 20 changed
-lines of code, or only texts and docs. The session re-reads its own
+This covers every PR with code and also projects that commit code
+straight to the default branch (e.g. server settings in infra): there,
+do the work on a branch, review it, and only then put it on the default
+branch.
+**Sensitive changes get one review by a subagent at medium strictness,
+whatever their size:** access rights, keys and secrets, login, server
+settings, the kit's hooks and gates, deleting data. Use the
+`code-review` skill at `medium` if available, otherwise a reviewer agent
+asked to "find bugs in this branch's changes". Fix what it finds;
+anything debatable becomes a question on a decision page. When unsure
+whether a change is sensitive, use the subagent. Never review the same
+diff twice: a second review is only for new changes made after the first.
+**Every other change the session reviews itself:** it re-reads its own
 diff, runs the tests and writes "checked myself" in the step report.
-**Sensitive changes always get the subagent, whatever their size:**
-access rights, keys and secrets, login, server settings, the kit's
-hooks and gates, deleting data. When unsure whether a change is small
-or sensitive, use the subagent. Never review the same diff twice: a
-second review is only for new changes made after the first.
 
 ## Incident log, `docs/incidents/`
 
@@ -140,9 +138,10 @@ keep outputs short.
 branches (use `kit-status`); `add_repo` only for a repository the task
 needs. Don't read large files whole — search (`Grep`, partial reads).
 
-**Model by stage**.
-- `opus`: the task brief, the plan and the questions to the user; the review
-  before a PR; execution only for tasks with real uncertainty (e.g. image
+**Model by stage** (defaults: a session may deviate when it pays, e.g. do
+a short search itself, and says why).
+- `opus`: the task brief, the plan and the questions to the user; the
+  subagent review of sensitive changes; execution only for tasks with real uncertainty (e.g. image
   recognition, PDF import, non-trivial canvas geometry) — and then the
   brief says why.
 - `sonnet`: executing a written plan (forms, pages, texts, small server

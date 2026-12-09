@@ -158,6 +158,6 @@ evidence. In the final step report (in the user's language), a table:
   reported as done.
 - Run the app or page as a user would (skill `run` or Playwright) when the
   task changes behaviour a user sees.
-- The review by a subagent (skill `nod:workflow`) is in addition
-  to this, not instead of it.
+- The subagent review of sensitive changes (skill `nod:workflow`) is in
+  addition to this, not instead of it.
 - Put the same table in the PR description.

@@ -12,7 +12,7 @@ thread doesn't get the variable: its instructions say "Projects mode: follow
 rules/PROJECTS.md".
 
 **What differs in Projects.**
-- No `create_session`, `send_message`, `archive_session` or handoff at 300k
+- No `create_session`, `send_message`, `archive_session` or handoff at 500k
   tokens: the coordinator creates threads, and the plugin loads by itself.
 - Any request to the owner from a thread lands in the shared chat: text, a
   decision card or a nod page. The thread publishes the page at once and

@@ -162,13 +162,13 @@ new main session starts by reading it.
 
 **Context limit for the main session.** The same limit applies to the
 main session. At about
-300k tokens, at a step boundary, it writes its handoff note at the top of
+500k tokens, at a step boundary, it writes its handoff note at the top of
 "In progress" in `docs/ROADMAP.md` and tells the user in one line that it is time
 to start a fresh main session. A main session that finds itself writing
 the code of a large topic stops and hands that topic to a thread.
 
 **Context limit for threads.** A thread whose context has reached about
-300k tokens hands its work over to a fresh thread, but only at a step
+500k tokens hands its work over to a fresh thread, but only at a step
 boundary: right after it finished a step (for example, made a commit),
 never in the middle of one. If little work remains before the task ends,
 the thread finishes it itself and does not hand over. The handover goes
@@ -185,6 +185,6 @@ like this:
 
 Known downsides, said plainly: the new thread knows only the note; the
 handover itself costs tokens; the thread can only estimate its own size
-roughly, so "about 300k" is a guide, not an exact line. The limit is set
+roughly, so "about 500k" is a guide, not an exact line. The limit is set
 by cost: every request re-reads the whole context, so a request costs in
 proportion to the context size.

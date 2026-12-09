@@ -127,7 +127,7 @@ grown: stop, split it (a new topic gets its own brief and page, skill
 ## Main rule: no answer, no work
 
 - Until a question is answered, don't start work on it, and stop work
-  already started. Subagents continue only approved work and review fixes.
+  already started; work the answer cannot change goes on. Subagents continue only approved work and review fixes.
 - Don't spend tokens on work that may have to be redone.
 - UI changes: mockup on the page first, code after.
 

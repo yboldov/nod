@@ -12,7 +12,8 @@ mistake as early and as cheaply as possible:
    before `git commit` / `git push` the nod hook blocks conflict
    markers, things that look like keys, shared files in a topic branch,
    files over 5 MB (`hooks/gates.py`).
-2. **Review subagent** before every PR — already a rule (skill
+2. **Review** before every PR — a subagent for sensitive changes, the
+   session itself for the rest; already a rule (skill
    `nod:workflow`).
 3. **CI on GitHub** — per project. This skill sets it up.
 4. **the user's own look** — screenshots in the PR description for UI changes.
@@ -85,7 +86,7 @@ After the answers, on a topic branch:
 
 ## Step 4. PR
 
-Usual flow (review subagent, PR buttons). In the PR description, in
+Usual flow (review, PR buttons). In the PR description, in
 the user's language: which checks were added and what each catches. Watch the PR until
 the new checks are green.
 
