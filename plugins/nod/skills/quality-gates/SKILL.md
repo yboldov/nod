@@ -49,8 +49,8 @@ for private ones). Questions usually:
   `https://github.com/<owner>/<repo>/settings/branches`);
 - for UI projects: screenshots in every PR with UI changes (recommended).
 
-A diagram of the layers helps (copy the idea of `gates.svg`: four rows,
-layers 1–2 shared, 3–4 per project).
+A diagram of the layers helps: four rows, layers 1–2 shared by every
+project, 3–4 set up per project.
 
 No answer, no work.
 

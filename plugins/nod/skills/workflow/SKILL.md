@@ -25,11 +25,14 @@ read `standalone.md`: roles of a main session and its threads, shared
 files with one writer, PR buttons, "merge it", handoff at 300k tokens. The
 sections below apply in both modes.
 
-**Subagents** (Agent tool) — for searching, reading many files, summaries,
-review. They return conclusions, not file contents. Prompts in English.
-- Search, reading, summaries: light model, `model: "haiku"`.
-- Writing code: the brief's execution model; brief, plan and pre-PR
-  review: `opus` (see "Model by stage" below).
+**Subagents** (Agent tool) each start from zero: a subagent re-reads what
+it needs and you then read its report. Use one when that pays: a wide
+search or reading across many files where only the conclusion matters,
+independent parts that can run in parallel, the pre-PR review. A lookup
+of a few tool calls you do yourself. They return conclusions, not file
+contents. Prompts in English.
+- Model: `haiku` for search, reading and summaries; the brief's execution
+  model for code; `opus` for the pre-PR review (see "Model by stage").
 - A subagent continues only approved work and review fixes.
 
 ## Roadmap `docs/ROADMAP.md`
@@ -156,12 +159,8 @@ needs. Don't read large files whole — search (`Grep`, partial reads).
   coordinator's, so every thread would run on its model. Recommend that
   the user sets the project's default model for new threads to Sonnet in the
   project settings.
-- Trial: the next 3–4 execution threads in Petlya run on `sonnet`. Compare
-  with `opus` threads: reviewer findings, rework after the user's comments,
-  cost. If clearly worse, go back to `opus`. The user accepts the risk.
 
 **Other habits.**
-- Broad searches go to a `haiku` subagent; keep only its conclusion.
 - Don't work on open questions.
 - Waiting for something: end the turn and let the event wake you; never
   sleep-poll.

@@ -12,19 +12,19 @@ and go on (rule 3). The PR is opened by the thread itself and merged on
 the user's card, as in the Projects part of `nod:workflow`, instead
 of a "branch ready" message.
 
-The path of a task, with the stops where work waits for the user:
+The stops where work waits for the user:
 
-1. **Task** — the user writes it in any form, even one line.
-2. **Explore** — read before asking. `haiku` subagents read code, docs and
-   history and return short conclusions; nothing is changed. Ask the user only
-   what the code can't answer.
-3. **Brief + questions** on the topic's decision page (stop 1).
-4. **Plan + mockups** (stop 2).
-5. **Helpers do the work** under the plan.
-6. **Verify** against the brief's "done when" list; failures go back to 5.
-7. **Result with evidence**, then the PR buttons (stop 3, as in skill
-   `nod:workflow`). A thread doesn't show them: it sends the
-   "branch ready" message to the main session, which shows the buttons.
+1. **Brief + questions** on the topic's decision page (stop 1). Read the
+   code and docs before asking; ask only what they can't answer.
+2. **Plan + mockups** (stop 2; for a small task they go on the first page,
+   see below).
+3. **Result with evidence** against the brief's "done when" list, then the
+   PR buttons (stop 3, as in skill `nod:workflow`). A thread doesn't show
+   them: it sends the "branch ready" message to the main session, which
+   shows the buttons.
+
+Between the stops the method is yours; use helpers where the work splits
+(see "Helper briefs").
 
 Sources behind this: Claude Code best practices
 (code.claude.com/docs/en/best-practices), Anthropic's multi-agent research
