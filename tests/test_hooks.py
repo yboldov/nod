@@ -41,7 +41,7 @@ class Base(unittest.TestCase):
         with open(gitconfig, "w") as f:
             f.write("[user]\n\tname = Test\n\temail = test\n[init]\n\tdefaultBranch = main\n")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in (
-            "EMAIL", "CLAUDE_CODE_PROJECTS_SESSION", "CLAUDE_CODE_ENTRYPOINT")}
+            "EMAIL", "CLAUDE_CODE_PROJECTS_SESSION", "CLAUDE_CODE_ENTRYPOINT", "T3CODE_THREAD_ID")}
         self.env.update(HOME=self.dir, GIT_CONFIG_GLOBAL=gitconfig, GIT_CONFIG_NOSYSTEM="1",
                         TMPDIR=self.tmp, TEMP=self.tmp, TMP=self.tmp, CLAUDE_PLUGIN_ROOT=PLUGIN,
                         KIT_VERSION_URL="file:///nonexistent")
@@ -646,7 +646,28 @@ class ProjectsMode(Base):
         self.assertIn("- be brief", p.stdout)
         self.assertNotIn("offer the skill `nod:setup`", p.stdout)
 
+    def test_t3_thread_selects_t3_rules(self):
+        p = self.hook("session_start.py", {}, T3CODE_THREAD_ID="thread-1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith(self.rules("T3.md")), p.stdout[:200])
+        self.assertIn("nod scripts: %s/scripts" % PLUGIN, p.stdout)
+        self.assertLess(len(p.stdout), 10000)
+        p = self.hook("session_start.py", {}, T3CODE_THREAD_ID="thread-1", CLAUDE_CODE_PROJECTS_SESSION="1")
+        self.assertTrue(p.stdout.startswith(self.rules("PROJECTS.md")))
+
+    def test_t3_texts_do_not_mention_standalone_tools(self):
+        files = [os.path.join(PLUGIN, "rules", "T3.md")]
+        for rel in ("workflow", "decision-pages"):
+            files.append(os.path.join(PLUGIN, "skills", rel, "t3.md"))
+        for path in files:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            for word in ("create_session", "archive_session", "kit-skills-copy", "threads-panel",
+                         "start_thread", "send_message("):
+                self.assertNotIn(word, text, "%s mentions %s" % (path, word))
+
     def test_size_limits(self):
+        self.assertLess(len(self.rules("T3.md")), 6000)
         self.assertLess(len(self.rules("PROJECTS.md")), 6000)
         self.assertLess(len(self.rules("RULES.md")), 9600)
 
@@ -668,7 +689,8 @@ class ProjectsMode(Base):
         with open(exe, "w") as f:
             f.write("#!/bin/sh\nexit 1\n")
         os.chmod(exe, 0o755)
-        for env, name in (({"CLAUDE_CODE_PROJECTS_SESSION": "1"}, "PROJECTS.md"), ({}, "RULES.md")):
+        for env, name in (({"CLAUDE_CODE_PROJECTS_SESSION": "1"}, "PROJECTS.md"),
+                          ({"T3CODE_THREAD_ID": "thread-1"}, "T3.md"), ({}, "RULES.md")):
             p = subprocess.run([shutil.which("sh"), os.path.join(HOOKS, "run.sh"), "session_start.py"], input="{}",
                                env=dict(self.env, PATH=folder, **env), capture_output=True, text=True)
             self.assertTrue(p.stdout.startswith(self.rules(name)), p.stdout[:200])
@@ -888,6 +910,150 @@ class PowerShellParsing(unittest.TestCase):
                 "<#\ngit commit\n#>", "$t = @'\ngit commit -m x\n'@", '$t = @"\ngit commit\n"@',
                 "git log --grep commit"):
             self.assertEqual(self.commits(command, self.REPO_DIR), [], command)
+
+
+class AgentModel(Base):
+    def call(self, **tool_input):
+        return self.hook("agent_model.py", {"tool_name": "Agent", "tool_input": tool_input})
+
+    def test_generic_agent_without_model_is_blocked(self):
+        for kind in ({}, {"subagent_type": "general-purpose"}, {"subagent_type": "claude"}):
+            p = self.call(prompt="find x", **kind)
+            self.assertEqual(p.returncode, 2, kind)
+            self.assertIn("model", p.stderr)
+
+    def test_model_fork_and_named_types_pass(self):
+        for kind in ({"model": "haiku"}, {"subagent_type": "fork"}, {"subagent_type": "Explore"},
+                     {"subagent_type": "general-purpose", "model": "sonnet"}):
+            p = self.call(prompt="find x", **kind)
+            self.assertEqual((p.returncode, p.stderr), (0, ""), kind)
+
+    def transcript(self, text):
+        path = self.path("m.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "message": {"content": text}}) + "\n")
+        return path
+
+    def blocked(self, path):
+        return self.hook("agent_model.py", {"tool_name": "Agent", "transcript_path": path,
+                                            "tool_input": {"prompt": "find x"}})
+
+    def test_project_line_names_this_projects_models(self):
+        line = ("Models (nod): plan=claude-fable-5-2; exec=claude-opus-5-5; coord=claude-opus-5-5; "
+                "search=claude-sonnet-5-5. Pass these full IDs.")
+        p = self.blocked(self.transcript("<project-instructions>\n" + line + "\n</project-instructions>"))
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("Models (nod)", p.stderr)
+        self.assertIn("search, reading, summaries: `sonnet`", p.stderr)
+        self.assertIn("executing a plan, routine work: `opus`", p.stderr)
+        self.assertIn("pre-PR review: `opus`", p.stderr)  # fable maps to opus
+
+    def test_a_rule_text_mentioning_the_line_does_not_hide_the_real_one(self):
+        text = ("8. the project's `Models (nod):` line wins\n"
+                "Models (nod): plan=claude-opus-5-5; exec=claude-opus-5-5; coord=claude-sonnet-5-5; "
+                "search=claude-haiku-5-5.")
+        p = self.blocked(self.transcript(text))
+        self.assertIn("executing a plan, routine work: `opus`", p.stderr)
+
+    def test_without_the_line_or_with_a_broken_transcript_the_old_message(self):
+        old = "`haiku` for search, reading and summaries"
+        cases = (self.transcript("no models here"), self.path("missing.jsonl"),
+                 self.transcript("Models (nod): plan=claude-opus-5-5; exec=claude-sonnet-5-5"))
+        for path in cases:
+            p = self.blocked(path)
+            self.assertEqual(p.returncode, 2, path)
+            self.assertIn(old, p.stderr)
+        p = self.hook("agent_model.py", {"tool_name": "Agent", "transcript_path": 5, "tool_input": {}})
+        self.assertEqual(p.returncode, 2)
+        self.assertIn(old, p.stderr)
+
+    def test_a_model_still_passes_with_the_line(self):
+        path = self.transcript("Models (nod): plan=claude-opus-5-5; exec=claude-sonnet-5-5; "
+                               "coord=claude-sonnet-5-5; search=claude-haiku-5-5.")
+        p = self.hook("agent_model.py", {"tool_name": "Agent", "transcript_path": path,
+                                         "tool_input": {"prompt": "x", "model": "opus"}})
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+
+    def test_other_tools_pass(self):
+        p = self.hook("agent_model.py", {"tool_name": "TaskCreate", "tool_input": {"subject": "x"}})
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+
+    def test_bad_input_passes(self):
+        p = subprocess.run(["sh", os.path.join(HOOKS, "run.sh"), "agent_model.py"], input="not json",
+                           env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0)
+
+    def test_hooks_json_wires_it(self):
+        with open(os.path.join(HOOKS, "hooks.json"), encoding="utf-8") as f:
+            pre = json.load(f)["hooks"]["PreToolUse"]
+        self.assertTrue(any(e["matcher"] == "Agent|Task" and "agent_model.py" in e["hooks"][0]["command"] for e in pre))
+
+
+class ContextGuard(Base):
+    def transcript(self, tokens, minutes_ago=0):
+        import datetime
+        stamp = (datetime.datetime.now(datetime.timezone.utc)
+                 - datetime.timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
+        path = self.path("t.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "timestamp": stamp, "message": {"usage": {
+                "input_tokens": 10, "cache_read_input_tokens": tokens - 20,
+                "cache_creation_input_tokens": 10}}}) + "\n")
+        return path
+
+    def run_guard(self, path, **env):
+        return self.hook("context_guard.py", {"transcript_path": path}, **env)
+
+    def context(self, p):
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"] if p.stdout else ""
+
+    def test_below_limit_is_silent(self):
+        self.assertEqual(self.run_guard(self.transcript(120000)).stdout, "")
+        self.assertEqual(self.run_guard(self.transcript(450000)).stdout, "")
+
+    def test_handoff_hint_once_per_100k(self):
+        path = self.transcript(510000)
+        self.assertIn("handoff", self.context(self.run_guard(path)))
+        self.assertEqual(self.run_guard(path).stdout, "")
+        self.assertIn("handoff", self.context(self.run_guard(self.transcript(605000))))
+
+    def test_stale_cache_hint_once(self):
+        path = self.transcript(200000, minutes_ago=90)
+        self.assertIn("cache", self.context(self.run_guard(path)))
+        self.assertEqual(self.run_guard(path).stdout, "")
+        self.assertEqual(self.run_guard(self.transcript(100000, minutes_ago=90)).stdout, "")
+
+    def test_subagent_entries_and_huge_lines_are_handled(self):
+        path = self.transcript(520000)
+        with open(path, "a", encoding="utf-8") as f:  # a small subagent turn after the main one
+            f.write(json.dumps({"type": "assistant", "isSidechain": True, "message": {"usage": {
+                "input_tokens": 500}}}) + "\n")
+            f.write(json.dumps({"type": "user", "message": {"content": "x" * 600000}}) + "\n")
+        self.assertIn("handoff", self.context(self.run_guard(path)))
+
+    def test_bad_timestamp_keeps_the_handoff_hint(self):
+        path = self.path("t2.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "timestamp": "garbage", "message": {"usage": {
+                "input_tokens": 520000}}}) + "\n")
+        self.assertIn("handoff", self.context(self.run_guard(path)))
+
+    def test_t3_mode_skips_only_the_handoff_hint(self):
+        self.assertEqual(self.run_guard(self.transcript(650000), T3CODE_THREAD_ID="t").stdout, "")
+        path = self.transcript(650000, minutes_ago=90)
+        self.assertIn("cache", self.context(self.run_guard(path, T3CODE_THREAD_ID="t")))
+
+    def test_projects_mode_and_bad_files_are_silent(self):
+        path = self.transcript(650000)
+        self.assertEqual(self.run_guard(path, CLAUDE_CODE_PROJECTS_SESSION="1").stdout, "")
+        self.assertEqual(self.run_guard(path, CLAUDE_CODE_ENTRYPOINT="remote_projects").stdout, "")
+        self.assertEqual(self.run_guard(self.path("missing.jsonl")).stdout, "")
+        bad = self.path("bad.jsonl")
+        with open(bad, "w") as f:
+            f.write("not json\n{}\n")
+        self.assertEqual(self.run_guard(bad).stdout, "")
 
 
 class Files(unittest.TestCase):

@@ -60,15 +60,15 @@ the skills (rule 24 forbids copies).
 
 ## What the hooks need
 
-The plugin runs its own commands (checks before commit and push, draft
-autosave on `claude/…` branches, a GitHub sync check at session start — see
-`features/sync.md`). On a computer or server they need:
+The plugin runs its own commands (checks before commit and push, a GitHub
+sync check at session start, token guards — see `features/sync.md` and
+`features/gates.md`). On a computer or server they need:
 
 - Git 2.31 or newer (`git --version`); on Windows, Git for Windows — without
   its `sh` the hooks won't run and the rules won't print;
 - Python 3.7 or newer: `python3`, `python` or `py -3`. On Windows install
   from python.org; the Microsoft Store stub doesn't count;
-- a git identity (drafts aren't saved without it), set once:
+- a git identity (commits fail without it), set once:
   `git config --global user.name "NAME"` and
   `git config --global user.email "EMAIL"`.
 

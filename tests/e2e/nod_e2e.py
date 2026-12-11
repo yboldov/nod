@@ -142,6 +142,13 @@ def inner_main():
         r = urllib.request.Request(f"{BASE}/api/agent/pages/{pid}/answers?peek=1", headers={"Authorization": "Bearer " + key})
         return json.load(urllib.request.urlopen(r, timeout=10))
 
+    def api_reply(pid, nid, text):
+        r = urllib.request.Request(f"{BASE}/api/agent/pages/{pid}/notes/{nid}/messages", method="POST",
+                                   data=json.dumps({"text": text}).encode(),
+                                   headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        urllib.request.urlopen(r, timeout=10).read()
+    api_answers.reply = api_reply
+
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         for kind in ("phone", "desktop"):
@@ -446,6 +453,64 @@ def run_context(kind, ctx, api_answers, results, png):
         page.locator("#q-q1 .nt, [data-block='sec:s1']").first.scroll_into_view_if_needed()
     step(5, "text note", s_note)
 
+    def s_thread():
+        phrase = "Third sentence"
+        select_phrase('[data-block="q:q1"]', phrase)
+        pop_in_view(phone)
+        tap(page.locator(".pop textarea")); page.keyboard.type("Why is it here?")
+        tap(page.locator(".pop .btn", has_text="Ask"))
+        until(lambda: len(api_answers(pid)["notes"]) == 2, "question stored")
+        nid = [n for n in api_answers(pid)["notes"] if n["target"].get("quote") == phrase][0]["id"]
+        api_answers.reply(pid, nid, "To end the paragraph.")
+        row = page.locator("#q-q1 .nt.row")
+        if phone:
+            until(lambda: "1 answer" in row.inner_text(), "row shows the answer count")
+            check(page.locator("#q-q1 .nt .msg").count() == 0, "no copy of the messages in the list")
+            page.locator("#sheet .msg.claude").wait_for()
+            audit("thread sheet")
+            shot("05b-sheet")
+            tap(page.locator("#sheet .sheet-bar .x"))
+            row.scroll_into_view_if_needed()
+            shot("05c-row")
+            vp = page.viewport_size
+            page.set_viewport_size({"width": 844, "height": 390})
+            page.locator("#q-q1 .nt .msg.claude").wait_for()
+            check(row.count() == 0, "turned sideways: the thread is inline again")
+            page.set_viewport_size(vp)
+            row.wait_for()
+            tap(row)
+            page.locator("#sheet .msg.claude").wait_for()
+            tap(page.locator("#sheet .del"))
+        else:
+            page.locator("#q-q1 .nt .msg.claude").wait_for()
+            check(row.count() == 0, "wide screen keeps the thread inline")
+            tap(page.locator("#q-q1 .nt .x"))
+        until(lambda: len(api_answers(pid)["notes"]) == 1, "thread note deleted")
+        check(page.locator("#sheet").count() == 0 and page.locator("#q-q1 .nt").count() == 0, "sheet and row gone")
+    step(51, "mini-thread", s_thread)
+
+    def s_column():
+        if phone:
+            return
+        before = {n["id"] for n in api_answers(pid)["notes"]}
+        def add(block, quote):
+            r = urllib.request.Request(f"{BASE}/api/pages/{pid}/notes", method="POST", headers={"Content-Type": "application/json"},
+                                       data=json.dumps({"target": {"kind": "text", "block": block, "quote": quote, "prefix": "", "suffix": ""},
+                                                        "label": "good", "text": "Note " + quote}).encode())
+            return json.load(urllib.request.urlopen(r, timeout=10))["id"]
+        ids = [add("sec:s1", w) for w in ("first", "with", "plain", "text", "select")] + [add("sec:s2", "wide")]
+        page.reload(); page.wait_for_selector(".nt")
+        page.wait_for_timeout(500)
+        boxes = sorted((e.bounding_box() for e in page.locator(".nt").all()), key=lambda b: b["y"])
+        check(len(boxes) == len(before) + len(ids), f"all notes drawn {len(boxes)}")
+        for a, b in zip(boxes, boxes[1:]):
+            check(a["y"] + a["height"] <= b["y"] + 0.5, f"notes of neighbour cards overlap {a} {b}")
+        shot("52-column")
+        for nid in ids:
+            urllib.request.urlopen(urllib.request.Request(f"{BASE}/api/pages/{pid}/notes/{nid}", method="DELETE"), timeout=10).read()
+        page.reload(); page.wait_for_selector("#q-q1")
+    step(52, "notes column", s_column)
+
     # ---- 6 image pin
     def s_pin():
         card = page.locator(".card", has=page.locator('[data-block="sec:s2"]'))
@@ -642,8 +707,7 @@ def run_context(kind, ctx, api_answers, results, png):
         check(proc.poll() is None, "wait exited early")
         btn = page.get_by_role("button", name="Done", exact=True)
         tap(btn)
-        until(lambda: "Sent" in page.locator(".done-bar").inner_text(), "confirmation")
-        check(page.locator(".done-bar .hint").is_visible() and "answered" in page.locator(".done-bar .hint").inner_text(), "hint")
+        until(lambda: any(t in page.locator(".done-bar").inner_text() for t in ("waiting for the thread to take it", "The thread took the answers")), "delivery status")
         out, _ = proc.communicate(timeout=30)
         check(proc.returncode == 0 and "DONE" in out, f"wait rc={proc.returncode} {out[:200]}")
         check(len(api_answers(pid)["done"]) == 1, "done stored")

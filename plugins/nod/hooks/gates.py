@@ -428,9 +428,10 @@ def check(root, action, scope, allowed):
     if "shared" not in allowed:
         bad, branch = shared_changed(root, log_names, content)
         if bad:
-            problems.append("shared files changed in topic branch '%s': %s. Only the main session "
-                            "edits them, on the default branch (rule 15). Run `python3 %s` to "
-                            "print the lines to send to the main session, then `python3 %s "
+            problems.append("shared files changed in topic branch '%s': %s. They are edited only "
+                            "on the default branch (rule 15; T3 mode: rule 12). Run `python3 %s` to "
+                            "print the lines (send them to the main session; in T3 mode commit them to the "
+                            "default branch yourself), then `python3 %s "
                             "--restore` and commit (or `git checkout $(git merge-base %s HEAD) -- <files>`)."
                             % (branch, ", ".join(bad), SHARED_LINES, SHARED_LINES, kg.base_ref(root)))
 

@@ -13,13 +13,16 @@ nod gives every Claude session the same habits:
   topic), a roadmap, a task brief before work, review before a PR, one PR
   merged at a time, logs of decisions and incidents.
 - **Git gates.** Hooks block commits and pushes with conflict markers, keys,
-  shared files in a topic branch or huge files, and autosave drafts on
-  `claude/*` branches.
+  shared files in a topic branch or huge files.
+- **Token guards.** A hook blocks a subagent started without an explicit
+  model, and reminders arrive when a session's context gets very large or
+  its prompt cache has expired.
 - **Helper scripts** for branch status, conflict checks and task overlap.
 
 The repository is a Claude Code marketplace with one plugin, **nod**. The
-plugin works in two modes, Claude Code Projects (a coordinator plus threads)
-and plain sessions, and picks the mode by itself. Diagram:
+plugin works in three modes, plain sessions, Claude Code Projects (a
+coordinator plus threads) and T3 Code threads, and picks the mode by
+itself. Diagram:
 `docs/kit-scheme.svg`.
 
 ## Quick start
@@ -66,10 +69,14 @@ plugins/nod/
   .claude-plugin/plugin.json           — plugin description and version
   rules/RULES.md                       — the general rules (short)
   rules/PROJECTS.md                    — the same rules for Claude Code Projects mode
+  rules/T3.md                          — the same rules for T3 Code mode
   hooks/hooks.json                     — prints the rules and your profile at session start
                                          and runs checks before commit and push
   hooks/gates.py                       — checks: conflict markers, keys, shared files
                                          in a topic branch, files over 5 MB
+  hooks/agent_model.py                 — blocks a subagent started without a `model`
+  hooks/context_guard.py               — reminders on a very large context or an
+                                         expired prompt cache
   scripts/kit-status                   — one table with the state of all branches
   scripts/kit-check-conflicts          — will a branch merge cleanly; --pairs shows
                                          which branches conflict and a merge order
@@ -80,6 +87,8 @@ plugins/nod/
   skills/setup/SKILL.md                — first-run setup: writes your user profile
   skills/decision-pages/
     SKILL.md                           — how to ask questions with decision pages
+    formats.md                         — question formats: checkboxes, number, list
+                                         triage, text edit, placement, media, rounds
     nod.py                             — CLI: publish a page to the nod service, wait for
                                          "Done", read the answers
                                          (see docs/features/decision-pages.md)

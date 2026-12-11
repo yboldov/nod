@@ -33,10 +33,12 @@ if [ "$script" = session_start.py ]; then
     rules=RULES.md
     if [ "$CLAUDE_CODE_PROJECTS_SESSION" = 1 ] || [ "$CLAUDE_CODE_ENTRYPOINT" = remote_projects ]; then
         rules=PROJECTS.md
+    elif [ -n "$T3CODE_THREAD_ID" ]; then
+        rules=T3.md
     fi
     while IFS= read -r line || [ -n "$line" ]; do
         printf '%s\n' "$line"
     done < "$dir/../rules/$rules"
-    printf '\nWARNING: nod found no Python 3: quality gates and draft autosave are OFF. Tell the user.\n'
+    printf '\nWARNING: nod found no Python 3: quality gates are OFF. Tell the user.\n'
 fi
 exit 0

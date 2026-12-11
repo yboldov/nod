@@ -1,7 +1,7 @@
 # Decision and incident logs
 
-Since 2026-11-27 the logs are kept **one file per entry**, in both modes
-(Projects and plain sessions).
+Since 2026-11-27 the logs are kept **one file per entry**, in every mode
+(plain sessions, Projects and T3 Code).
 
 **Where things live.**
 - Decisions: `docs/decisions/YYYY-MM-DD-topic.md` (question → chosen option

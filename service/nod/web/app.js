@@ -10,7 +10,8 @@
 
   // ---------- state ----------
   const S = {meta: {}, data: {questions: []}, prev: null, answers: {}, notes: [], done: [], ro: false, roWhy: '',
-    dirty: {}, timers: {}, inflight: {}, toDelete: {}, pending: {}, pinMode: {}, pendingPin: null, pop: null};
+    dirty: {}, timers: {}, inflight: {}, toDelete: {}, pending: {}, pinMode: {}, pendingPin: null, pop: null,
+    rev: 0, listening: false, collapsed: {}, sheet: null, poll: false, open: {}, drafts: {}};
   // Per-render registry of DOM parts: text block, notes list, pin layers, picture grid, answer card parts.
   let reg = {};
 
@@ -46,7 +47,7 @@
     if (diff === 1) return 'yesterday at ' + hm;
     return MONTHS[d.getMonth()] + ' ' + d.getDate() + ' at ' + hm;
   }
-  function plural(n, one, few, many) {
+  function plural(n, one, many) {
     return n === 1 ? one : many;
   }
   function toast(msg) {
@@ -56,7 +57,7 @@
     toast.t = setTimeout(() => { t.hidden = true; }, 6000);
   }
 
-  // JSON request to /api/pages/<id>/...; throws Error with the server's Russian text.
+  // JSON request to /api/pages/<id>/...; throws Error with the server's error text.
   async function api(method, path, body, headers) {
     const opt = {method, headers: Object.assign({Accept: 'application/json'}, headers), credentials: 'same-origin'};
     if (body instanceof Blob) opt.body = body;
@@ -147,20 +148,41 @@
   }
 
   // ---------- notes: list, pins, popover ----------
+  function quoteEl(n, tag) {
+    const root = reg.blocks[n.target.block];
+    const lost = !root || !locate(root, n.target);
+    const q = el(tag, 'qt' + (lost ? ' lost' : ''), '“' + (n.target.quote.length > 140 ? n.target.quote.slice(0, 140) + '…' : n.target.quote) + '”');
+    if (lost) q.append(document.createTextNode(' '), el('span', 'chip', 'to the earlier text'));
+    return q;
+  }
+  // Phone: a note with a thread is one line in the list; the messages and "Delete" live in the sheet.
+  function threadRow(n, num) {
+    const row = btn('', 'nt row', () => openThread(n));
+    row.dataset.nid = n.id;
+    if (n.target.kind === 'text') row.append(quoteEl(n, 'span'));
+    else { const h = el('span'); h.append(el('span', 'n', String(num)), document.createTextNode(' · mark on the picture')); row.append(h); }
+    if (n.label) row.append(el('span', 'lab ' + n.label, LABELS[n.label] || n.label));
+    const msgs = (n.thread || []).filter(m => !m.first);
+    const answers = msgs.filter(m => m.who === 'claude').length;
+    let text = 'Discussion';
+    if (S.collapsed[n.id]) text = 'Resolved ✓ · ' + msgs.length + ' ' + plural(msgs.length, 'message', 'messages');
+    else if (answers) text += ' · ' + answers + ' ' + plural(answers, 'answer', 'answers');
+    row.append(el('span', 'go', text + ' ›'));
+    if (pendingAsk(n)) { const [k, t] = askStatus(n); row.append(el('span', 'ask-status ' + k, t)); }
+    return row;
+  }
   function noteItem(n, num) {
+    if (isSheet() && hasThread(n)) return threadRow(n, num);
     const d = el('div', 'nt'), body = el('div', 'body');
+    d.dataset.nid = n.id;
     const head = el('div');
     if (n.target.kind === 'image') head.append(el('span', 'n', String(num)), document.createTextNode(' · '));
     if (n.label) head.append(el('span', 'lab ' + n.label, LABELS[n.label] || n.label), document.createTextNode(' '));
     if (n.text) head.append(document.createTextNode(n.text));
-    if (n.target.kind === 'text') {
-      const root = reg.blocks[n.target.block];
-      const lost = !root || !locate(root, n.target);
-      const q = el('div', 'qt' + (lost ? ' lost' : ''), '“' + (n.target.quote.length > 140 ? n.target.quote.slice(0, 140) + '…' : n.target.quote) + '”');
-      if (lost) q.append(document.createTextNode(' '), el('span', 'chip', 'to the earlier text'));
-      body.append(q);
-    }
+    if (n.target.kind === 'text') body.append(quoteEl(n, 'div'));
     body.append(head);
+    if (hasThread(n)) body.append(threadBox(n));
+    else if (!S.ro) body.append(btn('Ask Claude', 'linkbtn askmore', () => openThread(n)));
     d.append(body);
     if (!S.ro) {
       const x = btn('×', 'x', () => removeNote(n));
@@ -188,6 +210,8 @@
     rehighlight(key);
     // Highlighting changes nothing in the list, but "lost" status depends on it being computed first.
     drawPins(key);
+    layoutColumn();
+    ensurePolling();
   }
   function drawPins(key) {
     let num = 0;
@@ -210,6 +234,7 @@
     if (S.pop) S.pop.remove();
     S.pop = null; S.pendingPin = null;
     for (const k of Object.keys(reg.layers || {})) drawPins(k);
+    layoutColumn();
   }
   // Popover with labels and a text field; saves one note for the given target.
   function openPop(key, target) {
@@ -232,25 +257,201 @@
     const ta = el('textarea'); ta.rows = 2; ta.placeholder = 'What is wrong here, or what is good';
     ta.setAttribute('aria-label', 'Note text');
     const err = el('p', 'errline'), acts = el('div', 'acts');
-    const save = btn('Save', 'btn small', async () => {
-      if (!ta.value.trim() && !label) { err.textContent = 'Write a note or pick a label.'; return; }
-      save.disabled = true; err.textContent = '';
+    const send = async ask => {
+      if (ask ? !ta.value.trim() : !ta.value.trim() && !label) {
+        err.textContent = ask ? 'Write a question.' : 'Write a note or pick a label.'; return;
+      }
+      save.disabled = askBtn.disabled = true; err.textContent = '';
       try {
-        const note = await api('POST', '/notes', {target, label, text: ta.value.trim()});
+        const note = await api('POST', '/notes', {target, label, text: ta.value.trim(), ask});
         S.notes.push(note);
         closePop();
         renderNotes(key);
+        if (ask) openThread(note);
       } catch (e) { err.textContent = 'Not saved: ' + e.message + '. The text is kept; you can press again.'; }
-      save.disabled = false;
-    });
-    acts.append(btn('cancel', 'linkbtn', closePop), save);
+      save.disabled = askBtn.disabled = false;
+    };
+    const save = btn('Save', 'btn small', () => send(false));
+    const askBtn = btn('Ask', 'btn small solid', () => send(true));
+    askBtn.title = 'Claude answers right here, in a mini-thread';
+    const right = el('div', 'acts-r'); right.append(save, askBtn);
+    acts.append(btn('cancel', 'linkbtn', closePop), right);
     pop.append(labs, ta, err, acts);
     box.before(pop);
+    pop._anchorKey = key;
     S.pop = pop;
+    layoutColumn();
     // The popover opens only after an explicit tap, so focusing here cannot break a selection in progress.
     ta.focus({preventScroll: true});
     pop.scrollIntoView({block: 'center', behavior: 'smooth'});
   }
+  // ---------- mini-threads: the user asks, Claude answers in the same note ----------
+  const hasThread = n => (n.thread || []).some(m => !m.first) || pendingAsk(n) || !!S.open[n.id];
+  const pendingAsk = n => { const t = n.thread || []; const m = t[t.length - 1]; return !!(m && m.who === 'user' && m.ask); };
+  const ASK_WAIT_MS = 90000;
+  // "sent" -> "Claude is reading" -> reply; no listening session for 90 s -> the question waits for "Done".
+  function askStatus(n) {
+    const m = n.thread[n.thread.length - 1];
+    if (m.claimed_at) return ['reading', 'Claude is reading…'];
+    const age = Date.now() - new Date(m.at).getTime();
+    if (age >= ASK_WAIT_MS && !S.listening) return ['idle', 'The thread is not answering right now. The question is saved; it arrives with "Done".'];
+    return ['sent', 'Sent, waiting for Claude…'];
+  }
+  function threadBox(n) {
+    const box = el('div', 'thread');
+    const msgs = (n.thread || []).filter(m => !m.first);
+    if (S.collapsed[n.id]) {
+      const head = el('div', 'thr-head');
+      head.append(el('span', 'hint', 'Thread resolved · ' + msgs.length + ' ' + plural(msgs.length, 'message', 'messages')),
+        btn('Expand', 'linkbtn', () => { delete S.collapsed[n.id]; renderNotes(n.target.block); }));
+      box.append(head);
+      return box;
+    }
+    fillThread(box, n);
+    return box;
+  }
+  // Messages, status, the answer field. Used inline and in the phone sheet.
+  function fillThread(box, n) {
+    for (const m of n.thread || []) {
+      if (m.first) continue;
+      const row = el('div', 'msg ' + (m.who === 'claude' ? 'claude' : 'user'));
+      row.append(el('b', null, m.who === 'claude' ? 'Claude' : 'You'), el('span', null, m.text));
+      box.append(row);
+    }
+    if (pendingAsk(n)) { const [k, t] = askStatus(n); box.append(el('div', 'ask-status ' + k, t)); }
+    if (S.ro) return;
+    const ta = el('textarea'); ta.rows = 1; ta.placeholder = 'Ask more…';
+    ta.setAttribute('aria-label', 'Message in the mini-thread');
+    ta.value = S.drafts[n.id] || '';
+    ta.addEventListener('input', () => { S.drafts[n.id] = ta.value; });
+    const err = el('p', 'errline'), acts = el('div', 'thr-acts');
+    const go = btn('Ask', 'btn small solid', async () => {
+      const text = ta.value.trim();
+      if (!text) { err.textContent = 'Write a question.'; return; }
+      go.disabled = true; err.textContent = '';
+      try {
+        const msg = await api('POST', '/notes/' + encodeURIComponent(n.id) + '/messages', {text, ask: true});
+        n.thread = (n.thread || []).concat(msg);
+        ta.value = ''; delete S.drafts[n.id]; delete S.collapsed[n.id];
+        renderNotes(n.target.block);
+        if (S.sheet && S.sheet.id === n.id) renderSheet();
+      } catch (e) { err.textContent = 'Not sent: ' + e.message; go.disabled = false; }
+    });
+    acts.append(go);
+    if ((n.thread || []).length > 1) {
+      acts.append(btn('Resolved ✓', 'btn small plain', () => {
+        S.collapsed[n.id] = true; closeSheet(); renderNotes(n.target.block);
+      }));
+    }
+    box.append(ta, err, acts);
+  }
+  // Phone: the thread opens as a sheet from the bottom; the text stays visible above it.
+  const SHEET_Q = window.matchMedia ? matchMedia('(max-width:700px)') : {matches: false};
+  const COLUMN_Q = window.matchMedia ? matchMedia('(min-width:1100px)') : {matches: false};
+  const isSheet = () => SHEET_Q.matches;
+  // Rotating the phone crosses the breakpoint: rows and inline cards must be redrawn.
+  if (SHEET_Q.addEventListener) SHEET_Q.addEventListener('change', () => {
+    if (!isSheet()) closeSheet();
+    Object.keys(reg.notes || {}).forEach(renderNotes);
+  });
+  function openThread(n) {
+    if (!isSheet()) {
+      S.open[n.id] = true;
+      renderNotes(n.target.block);
+      const box = reg.notes[n.target.block];
+      const item = box && [...box.children].find(c => c.dataset.nid === n.id);
+      const ta = item && item.querySelector('textarea');
+      if (ta) ta.focus({preventScroll: false});
+      return;
+    }
+    S.sheet = {id: n.id, key: n.target.block};
+    renderSheet();
+  }
+  function closeSheet() {
+    if (S.sheet) { const el0 = $('sheet'); if (el0) el0.remove(); }
+    S.sheet = null;
+  }
+  function renderSheet() {
+    let sh = $('sheet');
+    const n = S.sheet && S.notes.find(x => x.id === S.sheet.id);
+    if (!n) { closeSheet(); return; }
+    if (!sh) { sh = el('div', 'sheet'); sh.id = 'sheet'; sh.setAttribute('role', 'dialog'); sh.setAttribute('aria-label', 'Mini-thread'); document.body.append(sh); }
+    sh.replaceChildren();
+    const bar = el('div', 'sheet-bar');
+    bar.append(el('b', null, 'Mini-thread'), btn('×', 'x', closeSheet));
+    bar.lastChild.setAttribute('aria-label', 'Close');
+    const body = el('div', 'sheet-body');
+    if (n.target.kind === 'text') body.append(el('div', 'qt', '“' + (n.target.quote.length > 140 ? n.target.quote.slice(0, 140) + '…' : n.target.quote) + '”'));
+    body.append(el('div', 'msg user', ''));
+    body.lastChild.append(el('b', null, 'You'), el('span', null, n.text || ''));
+    fillThread(body, n);
+    if (!S.ro) body.append(btn('Delete the note', 'linkbtn del', async e => {
+      const b = e.currentTarget;
+      b.disabled = true;
+      await removeNote(n);
+      if (!S.notes.some(x => x.id === n.id)) closeSheet(); else b.disabled = false;
+    }));
+    sh.append(bar, body);
+    body.scrollTop = body.scrollHeight;
+  }
+  // Live updates: while a question waits, a long poll brings Claude's answer (no reload).
+  const anyPending = () => !S.ro && S.notes.some(pendingAsk);
+  function ensurePolling() {
+    if (S.poll || !anyPending()) return;
+    S.poll = true;
+    (async () => {
+      while (anyPending()) {
+        try {
+          const r = await api('GET', '/events?since=' + S.rev + '&timeout=25');
+          S.listening = !!r.listening;
+          if (r.notes && r.rev !== S.rev) {
+            S.rev = r.rev; S.notes = r.notes;
+            Object.keys(reg.notes).forEach(renderNotes);
+            if (S.sheet) renderSheet();
+          } else if (r.rev !== S.rev) S.rev = r.rev;
+        } catch (e) { await new Promise(res => setTimeout(res, 4000)); }
+      }
+      S.poll = false;
+    })();
+  }
+  // The statuses depend on time ("not answering" after 90 s): refresh the open questions every 5 s.
+  const typing = () => { const a = document.activeElement; return !!(a && a.tagName === 'TEXTAREA' && a.closest('.thread, .sheet')); };
+  setInterval(() => {
+    if (!anyPending() || S.pop || typing()) return;
+    Object.keys(reg.notes).forEach(renderNotes);
+    if (S.sheet) renderSheet();
+  }, 5000);
+  // Wide screens: the notes of a block stand in a column to the right of the text, at the height of the block.
+  function layoutColumn() {
+    if (!reg.notes) return;
+    const items = [];
+    for (const key of Object.keys(reg.notes)) {
+      const box = reg.notes[key], anchor = (reg.blocks[key] && reg.blocks[key].querySelector && reg.blocks[key].querySelector('mark.hl')) ||
+        reg.blocks[key] || (reg.shots[key]);
+      const pop = box.previousElementSibling && box.previousElementSibling === S.pop ? S.pop : null;
+      for (const e of [pop, box]) if (e) { e.style.top = ''; items.push({e, anchor, card: box.closest('.card')}); }
+    }
+    document.body.classList.toggle('wide', COLUMN_Q.matches);
+    if (!COLUMN_Q.matches) return;
+    // One column for the whole page: a long list at one card pushes the notes of the next card down instead of covering them.
+    const rows = items.filter(it => it.card && it.e.offsetHeight).map(it => {
+      const base = it.card.getBoundingClientRect().top;
+      return {it, base, y: it.anchor && it.anchor !== it.e ? it.anchor.getBoundingClientRect().top : base};
+    });
+    rows.sort((a, b) => a.y - b.y);
+    let cursor = -Infinity;
+    for (const r of rows) {
+      const y = Math.max(r.y, cursor);
+      r.it.e.style.top = (y - r.base) + 'px';
+      cursor = y + r.it.e.offsetHeight + 8;
+    }
+  }
+  addEventListener('resize', () => { layoutColumn(); });
+  if (window.ResizeObserver) {
+    let raf = 0;
+    new ResizeObserver(() => { cancelAnimationFrame(raf); raf = requestAnimationFrame(layoutColumn); }).observe(document.body);
+  }
+
   // The note target for the current text selection, or null (no selection, outside a block, inside the popover).
   function selectionTarget() {
     if (S.ro || !reg.blocks) return null;
@@ -717,6 +918,7 @@
     const a = S.answers[qid] || {};
     const body = {choice: a.choice || '', note: a.note || '', images: a.images || []};
     if (a.via) body.via = a.via;
+    for (const k of ['choices', 'value', 'inputs', 'items', 'ratings', 'text', 'positions']) if (a[k] !== undefined) body[k] = a[k];
     setState(qid, 'Saving…');
     S.inflight[qid] = (async () => {
       try {
@@ -821,13 +1023,36 @@
   }
 
   // ---------- accept all ----------
-  const recommended = q => (q.options || []).find(o => o.recommended);
-  const acceptable = () => (S.data.questions || []).filter(q => recommended(q) && !(S.answers[q.id] && S.answers[q.id].choice));
+  // The answer "Accept all" gives a question, or null when it has no "recommended".
+  function recommendedAnswer(q) {
+    const t = q.type || 'choice';
+    if (t === 'multi') {
+      const labels = (q.options || []).filter(o => o.recommended).map(o => o.label);
+      return labels.length ? {choices: labels, choice: labels.join('; ')} : null;
+    }
+    if (t === 'number') {
+      const p = ((q.number || {}).presets || []).find(x => x.recommended);
+      return p ? {value: p.value, choice: numText(q, p.value)} : null;
+    }
+    if (t === 'triage') {
+      const its = q.items || [];
+      if (!its.some(it => it.recommended)) return null;
+      const cur = (S.answers[q.id] || {}).items || {};
+      const items = {};
+      for (const it of its) items[it.id] = {verdict: (cur[it.id] && cur[it.id].verdict) || it.recommended || null, note: (cur[it.id] && cur[it.id].note) || ''};
+      return {items, choice: triageSummary(q, items)};
+    }
+    if (t === 'text') return {text: q.draft, choice: 'no edits'};
+    if (t === 'layout') return {positions: layoutStart(q), choice: 'as in the mockup'};
+    const o = (q.options || []).find(o => o.recommended);
+    return o ? {choice: o.label} : null;
+  }
+  const acceptable = () => (S.data.questions || []).filter(q => recommendedAnswer(q) && !(S.answers[q.id] && S.answers[q.id].choice));
   function acceptAll() {
     for (const q of acceptable()) {
-      setAnswer(q.id, {choice: recommended(q).label, via: 'accept-all'});
+      setAnswer(q.id, Object.assign(recommendedAnswer(q), {via: 'accept-all'}));
       const p = reg.cards[q.id];
-      p.card.querySelectorAll('.opt').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.label === recommended(q).label)));
+      if (p.sync) p.sync();
       showVia(q.id);
       touch(q.id);
     }
@@ -892,10 +1117,29 @@
     if (!S.ro) card.append(pinBar(key));
   }
 
+  const isPicked = (q, label) => {
+    const a = S.answers[q.id] || {};
+    return q.type === 'multi' ? (a.choices || []).includes(label) : a.choice === label;
+  };
+  // Pick or toggle an option; returns false when a multi question is already at its max.
+  function pickOption(q, label) {
+    if (q.type === 'multi') {
+      const cur = ((S.answers[q.id] || {}).choices || []).slice();
+      const i = cur.indexOf(label);
+      if (i >= 0) cur.splice(i, 1);
+      else {
+        if (q.max && cur.length >= q.max) { setState(q.id, 'You can pick at most ' + q.max, true); return false; }
+        cur.push(label);
+      }
+      const order = (q.options || []).map(o => o.label), choices = order.filter(l => cur.includes(l));
+      setAnswer(q.id, {choices, choice: choices.join('; '), via: undefined});
+    } else setAnswer(q.id, {choice: label, via: undefined});
+    return true;
+  }
   function optionEl(q, o) {
     const wrap = el('div', 'optwrap'), b = el('button', 'opt');
     b.type = 'button'; b.disabled = S.ro; b.dataset.label = o.label;
-    b.setAttribute('aria-pressed', String((S.answers[q.id] || {}).choice === o.label));
+    b.setAttribute('aria-pressed', String(isPicked(q, o.label)));
     if (o.image) { const img = el('img'); img.src = assetUrl(o.image); img.alt = o.label; img.loading = 'lazy'; b.append(img); }
     const text = el('span'), line = el('span', 'line');
     text.append(el('b', null, o.label));
@@ -904,12 +1148,30 @@
     line.append(el('span', 'dot'), text);
     b.append(line);
     b.onclick = () => {
-      setAnswer(q.id, {choice: o.label, via: undefined});
-      b.closest('.opts').querySelectorAll('.opt').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+      if (!pickOption(q, o.label)) return;
+      reg.cards[q.id].sync();
       showVia(q.id);
       touch(q.id);
     };
     wrap.append(b);
+    if (typeof o.input === 'string') {
+      const inp = el('input', 'optin');
+      inp.type = 'text'; inp.placeholder = o.input || 'Your own option'; inp.disabled = S.ro; inp.maxLength = 2000;
+      inp.value = ((S.answers[q.id] || {}).inputs || {})[o.label] || '';
+      inp.setAttribute('aria-label', o.label + ': ' + (o.input || 'your own option'));
+      inp.oninput = () => {
+        const inputs = Object.assign({}, (S.answers[q.id] || {}).inputs);
+        if (inp.value) inputs[o.label] = inp.value; else delete inputs[o.label];
+        setAnswer(q.id, {inputs, via: undefined});
+        if (inp.value && !isPicked(q, o.label)) pickOption(q, o.label);
+        reg.cards[q.id].sync();
+        showVia(q.id);
+        touch(q.id);
+      };
+      wrap.append(inp);
+    }
+    if (o.audio || o.video) wrap.append(mediaEl(o.video ? 'video' : 'audio', o.video || o.audio, o.label));
+    if (q.rate) wrap.append(rateEl(q, o.label));
     if (o.image) {
       const z = btn('⤢', 'zoombtn optzoom', () => openLightbox([{src: assetUrl(o.image), caption: o.label}], 0));
       z.setAttribute('aria-label', 'Open the option picture enlarged');
@@ -929,37 +1191,375 @@
     else { const marker = el('div'); marker.dataset.block = key; marker.hidden = true; reg.blocks[key] = marker; card.append(marker); }
     appendPictures(card, key, q.images);
     card.append(notesBox(key));
-    if (q.options && q.options.length) {
-      const opts = el('div', 'opts');
+    if (q.media && q.media.length) {
+      const box = el('div', 'medias');
+      for (const m of q.media) {
+        const f = el('figure', 'media');
+        f.append(mediaEl(/^video\//.test(mediaType(m.src)) ? 'video' : 'audio', m.src, m.caption || ''));
+        if (m.caption) f.append(el('figcaption', null, m.caption));
+        box.append(f);
+      }
+      card.append(box);
+    }
+    let sync = () => {};
+    const t = q.type || 'choice';
+    if (t === 'number') sync = numberUI(card, q);
+    else if (t === 'text') sync = textUI(card, q);
+    else if (t === 'layout') sync = layoutUI(card, q);
+    else if (t === 'triage') sync = triageUI(card, q);
+    else if (q.options && q.options.length) {
+      const opts = el('div', 'opts' + (t === 'multi' ? ' multi' : ''));
       opts.setAttribute('role', 'group'); opts.setAttribute('aria-label', q.title);
       for (const o of q.options) opts.append(optionEl(q, o));
       card.append(opts);
+      let count = null;
+      if (t === 'multi') {
+        count = el('p', 'count');
+        card.append(count);
+      }
+      if (q.again) card.append(againEl(q));
+      sync = () => {
+        opts.querySelectorAll('.opt').forEach(x => x.setAttribute('aria-pressed', String(isPicked(q, x.dataset.label))));
+        const r = (S.answers[q.id] || {}).ratings || {};
+        opts.querySelectorAll('.rate button').forEach(b => b.setAttribute('aria-pressed', String(r[b.dataset.label] === b.dataset.v)));
+        if (count) {
+          const n = ((S.answers[q.id] || {}).choices || []).length;
+          const lim = q.min && q.max ? (q.min === q.max ? ', pick ' + q.max : ', pick ' + q.min + ' to ' + q.max)
+            : q.max ? ', up to ' + q.max : q.min ? ', at least ' + q.min : '';
+          count.textContent = 'You can pick several. Picked ' + n + ' of ' + q.options.length + lim;
+        }
+      };
+      sync();
     }
     const via = el('p', 'via');
     reg.cards[q.id] = {via};
     card.append(via);
-    commentUI(card, q.id, q.options && q.options.length ? 'Comment (if needed)' : 'Answer', q.options && q.options.length ? 1 : 2);
-    reg.cards[q.id].via = via;
+    const hasAnswerUI = t !== 'choice' && t !== 'multi' || (q.options && q.options.length);
+    commentUI(card, q.id, hasAnswerUI ? 'Comment (if needed)' : 'Answer', hasAnswerUI ? 1 : 2);
+    Object.assign(reg.cards[q.id], {via, sync});
     showVia(q.id);
     return card;
+  }
+
+  // ---------- number ----------
+  const fmtNum = v => String(Math.round(v * 1000) / 1000);
+  // unit: one word, or [singular, plural] forms ("line", "lines").
+  const unitFor = (q, v) => {
+    const u = (q.number || {}).unit;
+    if (!Array.isArray(u)) return u || '';
+    return Number.isInteger(v) ? plural(Math.abs(v), u[0], u[1]) : u[1];
+  };
+  const numText = (q, v) => fmtNum(v) + (unitFor(q, v) ? ' ' + unitFor(q, v) : '');
+  function numberUI(card, q) {
+    const spec = q.number || {}, step = spec.step || 1;
+    const box = el('div', 'numq'), row = el('div', 'num-row');
+    const range = el('input', 'range'), field = el('input', 'numfield'), unit = el('span', 'unit', '');
+    range.type = 'range'; field.type = 'number'; field.inputMode = 'decimal';
+    for (const x of [range, field]) { x.min = spec.min; x.max = spec.max; x.step = step; x.disabled = S.ro; }
+    range.setAttribute('aria-label', q.title); field.setAttribute('aria-label', q.title);
+    const fieldWrap = el('label', 'numbox');
+    fieldWrap.append(field, unit);
+    row.append(range, fieldWrap);
+    box.append(row);
+    const presets = el('div', 'presets');
+    for (const p of spec.presets || []) {
+      const b = btn(p.label || numText(q, p.value), 'pre', () => set(p.value));
+      b.dataset.value = p.value; b.disabled = S.ro;
+      if (p.recommended) b.append(el('span', 'rec', 'recommended'));
+      presets.append(b);
+    }
+    presets.append(el('span', 'hint', 'from ' + fmtNum(spec.min) + ' to ' + numText(q, spec.max)));
+    box.append(presets);
+    const previews = (spec.previews || []).slice().sort((a, b) => a.value - b.value);
+    let pv = null;
+    if (previews.length) {
+      pv = el('figure', 'numprev');
+      const img = el('img'), cap = el('figcaption');
+      img.alt = ''; pv.append(el('div', 'lbl', 'How it will look'), img, cap);
+      img.onclick = () => openLightbox([{src: img.src, caption: cap.textContent}], 0);
+      box.append(pv);
+    }
+    card.append(box);
+    function set(v) {
+      if (!isFinite(v)) return;
+      v = Math.min(spec.max, Math.max(spec.min, v));
+      setAnswer(q.id, {value: v, choice: numText(q, v), via: undefined});
+      sync(); showVia(q.id); touch(q.id);
+    }
+    range.oninput = () => set(Number(range.value));
+    field.onchange = () => { if (field.value !== '') set(Number(field.value)); };
+    function sync() {
+      const v = (S.answers[q.id] || {}).value;
+      const has = typeof v === 'number';
+      range.value = has ? v : (((spec.presets || []).find(p => p.recommended) || {}).value ?? spec.min);
+      range.classList.toggle('unset', !has);
+      unit.textContent = unitFor(q, has ? v : 5);
+      if (document.activeElement !== field) field.value = has ? v : '';
+      presets.querySelectorAll('.pre').forEach(b => b.setAttribute('aria-pressed', String(has && Number(b.dataset.value) === v)));
+      if (pv) {
+        const at = has ? v : Number(range.value);
+        const best = previews.reduce((a, b) => Math.abs(b.value - at) < Math.abs(a.value - at) ? b : a);
+        const img = pv.querySelector('img');
+        img.src = assetUrl(best.image); img.alt = 'Preview: ' + numText(q, best.value);
+        pv.querySelector('figcaption').textContent = (best.label || numText(q, best.value)) + (best.value !== at ? ' (nearest preview)' : '');
+      }
+    }
+    sync();
+    return sync;
+  }
+
+  // ---------- audio and video ----------
+  const MEDIA_EXT = {mp3: 'audio/mpeg', ogg: 'audio/ogg', m4a: 'audio/mp4', wav: 'audio/wav', mp4: 'video/mp4', webm: 'video/webm'};
+  const mediaType = src => MEDIA_EXT[String(src).split('.').pop().toLowerCase()] || '';
+  // Native controls: they work everywhere, with seeking. Starting one player pauses the others.
+  function mediaEl(kind, src, label) {
+    const m = el(kind, 'player ' + kind);
+    m.controls = true; m.preload = 'metadata'; m.src = assetUrl(src);
+    if (kind === 'video') m.playsInline = true;
+    m.setAttribute('aria-label', (kind === 'video' ? 'Video: ' : 'Audio: ') + label);
+    m.addEventListener('play', () => document.querySelectorAll('audio.player,video.player').forEach(x => { if (x !== m) x.pause(); }));
+    return m;
+  }
+
+  // ---------- rating and "show more" ----------
+  function rateEl(q, label) {
+    const box = el('div', 'rate');
+    for (const [v, sym, name] of [['up', '👍', 'keep'], ['down', '👎', 'drop']]) {
+      const b = btn(sym, 'r-' + v, () => {
+        const ratings = Object.assign({}, (S.answers[q.id] || {}).ratings);
+        if (ratings[label] === v) delete ratings[label]; else ratings[label] = v;
+        setAnswer(q.id, {ratings});
+        reg.cards[q.id].sync(); touch(q.id);
+      });
+      b.dataset.label = label; b.dataset.v = v; b.disabled = S.ro;
+      b.setAttribute('aria-label', name + ': ' + label);
+      b.setAttribute('aria-pressed', String(((S.answers[q.id] || {}).ratings || {})[label] === v));
+      box.append(b);
+    }
+    return box;
+  }
+  function againEl(q) {
+    const box = el('div', 'again'), ta = el('textarea'), msg = el('p', 'note');
+    ta.rows = 2; ta.maxLength = 5000; ta.disabled = S.ro;
+    ta.placeholder = 'What to change in the new round (if needed)';
+    ta.setAttribute('aria-label', 'What to change in the new round');
+    const b = btn('↻ None of these fit: show more', 'btn small again-btn', async () => {
+      b.disabled = true; msg.textContent = 'Sending…'; msg.className = 'note';
+      try {
+        if (!(await flushAll())) throw new Error('not all answers were saved');
+        const r = await api('POST', '/done', {again: q.id, text: ta.value});
+        S.done = r.done || S.done;
+        msg.textContent = '⏳ Sent. The model is preparing a new round; the page will show it as a new version.';
+        msg.className = 'note okline';
+      } catch (e) {
+        msg.textContent = 'Not sent: ' + e.message; msg.className = 'errline';
+      }
+      b.disabled = S.ro;
+    });
+    b.disabled = S.ro;
+    box.append(el('p', 'hint', 'The model uses the 👍/👎 ratings in the new round: 👍 stays, 👎 goes. The other questions of the page wait.'), ta, b, msg);
+    return box;
+  }
+
+  // ---------- text editing ----------
+  // Word diff (LCS over words and spaces); long texts fall back to whole lines.
+  function diffParts(a, b) {
+    let x = a.split(/(\s+)/).filter(Boolean), y = b.split(/(\s+)/).filter(Boolean);
+    if (x.length * y.length > 4e6) { x = a.split(/(\n)/); y = b.split(/(\n)/); }
+    const n = x.length, m = y.length, L = Array.from({length: n + 1}, () => new Int32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    const out = [], push = (k, t) => { const last = out[out.length - 1]; if (last && last[0] === k) last[1] += t; else out.push([k, t]); };
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (x[i] === y[j]) { push('=', x[i]); i++; j++; }
+      else if (L[i + 1][j] >= L[i][j + 1]) push('-', x[i++]);
+      else push('+', y[j++]);
+    }
+    while (i < n) push('-', x[i++]);
+    while (j < m) push('+', y[j++]);
+    return out;
+  }
+  function textUI(card, q) {
+    const tabs = el('div', 'tabs'), ta = el('textarea', 'draft'), view = el('div', 'diffview'), foot = el('div', 'tfoot');
+    const tEdit = btn('Edit', 'tab'), tDiff = btn('What changed', 'tab');
+    tabs.setAttribute('role', 'tablist'); tabs.append(tEdit, tDiff);
+    ta.rows = Math.min(14, Math.max(4, Math.ceil(q.draft.length / 60))); ta.disabled = S.ro; ta.maxLength = 40000;
+    ta.setAttribute('aria-label', q.title);
+    const info = el('span', 'hint'), reset = btn('Restore the draft', 'linkbtn', () => { ta.value = q.draft; save(); });
+    const keep = btn('Keep as is', 'btn small plain', () => { ta.value = q.draft; save(); });
+    reset.disabled = keep.disabled = S.ro;
+    foot.append(info, keep, reset);
+    card.append(tabs, ta, view, foot);
+    let mode = 'edit';
+    const show = m => { mode = m; sync(); };
+    tEdit.onclick = () => show('edit'); tDiff.onclick = () => show('diff');
+    function save() {
+      setAnswer(q.id, {text: ta.value, choice: ta.value === q.draft ? 'no edits' : 'edited', via: undefined});
+      sync(); showVia(q.id); touch(q.id);
+    }
+    ta.oninput = save;
+    function sync() {
+      const a = S.answers[q.id] || {};
+      const cur = typeof a.text === 'string' ? a.text : q.draft;
+      if (document.activeElement !== ta) ta.value = cur;
+      info.textContent = typeof a.text !== 'string' ? 'The model\'s draft, no edits yet' : cur !== q.draft ? 'Edited: see "What changed"' : 'No edits';
+      ta.hidden = mode !== 'edit'; view.hidden = mode !== 'diff';
+      tEdit.setAttribute('aria-pressed', String(mode === 'edit')); tDiff.setAttribute('aria-pressed', String(mode === 'diff'));
+      if (mode === 'diff') view.replaceChildren(...diffParts(q.draft, cur).map(([k, t]) => k === '=' ? document.createTextNode(t) : el(k === '+' ? 'ins' : 'del', null, t)));
+      keep.hidden = typeof a.text === 'string';
+    }
+    sync();
+    return sync;
+  }
+
+  // ---------- layout: drag elements over a picture ----------
+  const layoutStart = q => Object.fromEntries((((q.layout || {}).items) || []).map(it => [it.id, {x: it.x, y: it.y}]));
+  const pct = v => Math.round(v * 1000) / 10 + '%';
+  function layoutUI(card, q) {
+    const lay = q.layout, stage = el('div', 'stage'), img = el('img'), chips = {}, ghosts = {};
+    img.src = assetUrl(lay.image); img.alt = ''; img.draggable = false;
+    stage.append(img);
+    const start = layoutStart(q);
+    for (const it of lay.items) {
+      const g = el('span', 'ghost', it.label);
+      g.style.left = pct(it.x); g.style.top = pct(it.y);
+      const c = el('button', 'chip-d', it.label);
+      c.type = 'button'; c.disabled = S.ro;
+      c.setAttribute('aria-label', it.label + ': drag it or move it with the arrow keys');
+      stage.append(g, c);
+      chips[it.id] = c; ghosts[it.id] = g;
+      let drag = null;
+      c.addEventListener('pointerdown', e => {
+        if (S.ro) return;
+        e.preventDefault(); c.setPointerCapture(e.pointerId); c.classList.add('drag');
+        const r = stage.getBoundingClientRect(), p = pos()[it.id];
+        drag = {dx: e.clientX - (r.left + p.x * r.width), dy: e.clientY - (r.top + p.y * r.height)};
+      });
+      c.addEventListener('pointermove', e => {
+        if (!drag) return;
+        const r = stage.getBoundingClientRect();
+        move(it.id, (e.clientX - drag.dx - r.left) / r.width, (e.clientY - drag.dy - r.top) / r.height, false);
+      });
+      const end = () => { if (!drag) return; drag = null; c.classList.remove('drag'); commit(); };
+      c.addEventListener('pointerup', end); c.addEventListener('pointercancel', end);
+      c.addEventListener('keydown', e => {
+        const d = {ArrowLeft: [-.01, 0], ArrowRight: [.01, 0], ArrowUp: [0, -.01], ArrowDown: [0, .01]}[e.key];
+        if (!d || S.ro) return;
+        e.preventDefault();
+        const p = pos()[it.id];
+        move(it.id, p.x + d[0] * (e.shiftKey ? 5 : 1), p.y + d[1] * (e.shiftKey ? 5 : 1), true);
+      });
+    }
+    const foot = el('div', 'tfoot'), info = el('span', 'hint');
+    const reset = btn('Reset', 'linkbtn', () => { setAnswer(q.id, {positions: start, choice: 'as in the mockup', via: undefined}); sync(); showVia(q.id); touch(q.id); });
+    reset.disabled = S.ro;
+    foot.append(info, reset);
+    card.append(stage, foot);
+    const pos = () => Object.assign({}, start, (S.answers[q.id] || {}).positions);
+    let live = null;
+    function move(id, x, y, save) {
+      live = Object.assign(pos(), live || {});
+      live[id] = {x: Math.round(clamp01(x) * 1000) / 1000, y: Math.round(clamp01(y) * 1000) / 1000};
+      place(live);
+      if (save) commit();
+    }
+    function commit() {
+      if (!live) return;
+      const moved = lay.items.filter(it => live[it.id].x !== it.x || live[it.id].y !== it.y).length;
+      setAnswer(q.id, {positions: live, choice: moved ? 'moved: ' + moved + ' of ' + lay.items.length : 'as in the mockup', via: undefined});
+      live = null; sync(); showVia(q.id); touch(q.id);
+    }
+    function place(p) {
+      for (const it of lay.items) {
+        const c = chips[it.id], moved = p[it.id].x !== it.x || p[it.id].y !== it.y;
+        c.style.left = pct(p[it.id].x); c.style.top = pct(p[it.id].y);
+        c.classList.toggle('moved', moved); ghosts[it.id].hidden = !moved;
+      }
+    }
+    function sync() {
+      place(pos());
+      const a = S.answers[q.id] || {};
+      const moved = a.positions ? lay.items.filter(it => a.positions[it.id] && (a.positions[it.id].x !== it.x || a.positions[it.id].y !== it.y)).length : 0;
+      info.textContent = moved ? 'Moved: ' + moved + ' of ' + lay.items.length + '. The dashed outline shows where it was.' : 'Drag the items with a finger or the mouse; the arrow keys move them more precisely.';
+    }
+    sync();
+    return sync;
+  }
+
+  // ---------- triage ----------
+  const VERDICT = {take: 'Take', later: 'Later', no: 'No'};
+  function triageSummary(q, items) {
+    const its = q.items || [];
+    if (!its.length || its.some(it => !(items[it.id] && items[it.id].verdict))) return '';
+    const n = k => its.filter(it => items[it.id].verdict === k).length;
+    return 'take ' + n('take') + ' · later ' + n('later') + ' · no ' + n('no');
+  }
+  function triageUI(card, q) {
+    const list = el('div', 'tri'), sum = el('p', 'sum');
+    const rows = {};
+    const cur = () => Object.assign({}, (S.answers[q.id] || {}).items);
+    function setItem(id, patch) {
+      const items = cur();
+      items[id] = Object.assign({verdict: null, note: ''}, items[id], patch);
+      setAnswer(q.id, {items, choice: triageSummary(q, items), via: undefined});
+      sync(); showVia(q.id); touch(q.id);
+    }
+    for (const it of q.items || []) {
+      const row = el('div', 'row'), t = el('div', 't');
+      t.append(el('b', null, it.label));
+      if (it.desc) t.append(el('small', null, it.desc));
+      const seg = el('div', 'seg');
+      seg.setAttribute('role', 'group'); seg.setAttribute('aria-label', it.label);
+      for (const k of Object.keys(VERDICT)) {
+        const b = btn(VERDICT[k], 'v-' + k, () => setItem(it.id, {verdict: (cur()[it.id] || {}).verdict === k ? null : k}));
+        b.dataset.v = k; b.disabled = S.ro;
+        if (it.recommended === k) { b.classList.add('r'); b.append(el('span', 'rmark', 'recommended')); }
+        seg.append(b);
+      }
+      const note = el('input', 'rownote');
+      note.type = 'text'; note.placeholder = 'Note (if needed)'; note.disabled = S.ro; note.maxLength = 2000;
+      note.setAttribute('aria-label', 'Note: ' + it.label);
+      note.oninput = () => setItem(it.id, {note: note.value});
+      row.append(t, seg, note);
+      list.append(row);
+      rows[it.id] = {seg, note};
+    }
+    card.append(list, sum);
+    function sync() {
+      const items = (S.answers[q.id] || {}).items || {};
+      const n = {take: 0, later: 0, no: 0};
+      for (const it of q.items || []) {
+        const v = (items[it.id] || {}).verdict;
+        if (v) n[v]++;
+        rows[it.id].seg.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === v)));
+        const nv = (items[it.id] || {}).note || '';
+        if (document.activeElement !== rows[it.id].note) rows[it.id].note.value = nv;
+        rows[it.id].note.hidden = S.ro && !nv;
+      }
+      const left = (q.items || []).length - n.take - n.later - n.no;
+      sum.replaceChildren('Take ', el('b', 'y', String(n.take)), ' · later ', el('b', 'l', String(n.later)), ' · no ', el('b', 'n', String(n.no)),
+        left ? ' · no decision ' + left : '');
+    }
+    sync();
+    return sync;
   }
 
   function changeBanner() {
     const d = S.data, p = S.prev, parts = [];
     const prevIds = new Set((p.questions || []).map(q => q.id));
     const nq = (d.questions || []).filter(q => !prevIds.has(q.id)).length;
-    if (nq) parts.push(nq + ' ' + plural(nq, 'new question', 'new question', 'new questions'));
+    if (nq) parts.push(nq + ' ' + plural(nq, 'new question', 'new questions'));
     const secKey = (s, i) => String(s.id ?? i), ps = new Map((p.sections || []).map((s, i) => [secKey(s, i), s]));
     const ns = (d.sections || []).filter((s, i) => !ps.has(secKey(s, i))).length;
-    if (ns) parts.push(ns + ' ' + plural(ns, 'new section', 'new section', 'new sections'));
+    if (ns) parts.push(ns + ' ' + plural(ns, 'new section', 'new sections'));
     const ch = [];
     if (d.brief && !same(d.brief, p.brief)) ch.push('task brief');
     if ((d.intro || '') !== (p.intro || '')) ch.push('intro');
     const pq = new Map((p.questions || []).map(q => [q.id, q]));
     const cq = (d.questions || []).filter(q => pq.has(q.id) && (pq.get(q.id).context || '') !== (q.context || '')).length;
-    if (cq) ch.push(cq + ' ' + plural(cq, 'question', 'question', 'questions'));
+    if (cq) ch.push(cq + ' ' + plural(cq, 'question', 'questions'));
     const cs = (d.sections || []).filter((s, i) => { const o = ps.get(secKey(s, i)); return o && (!same(s.text, o.text) || s.title !== o.title); }).length;
-    if (cs) ch.push(cs + ' ' + plural(cs, 'section', 'section', 'sections'));
+    if (cs) ch.push(cs + ' ' + plural(cs, 'section', 'sections'));
     if (ch.length) parts.push('changed: ' + ch.join(', '));
     const box = el('div', 'banner');
     box.append(el('b', null, 'Page updated ' + fmtWhen(S.meta.updated)));
@@ -1006,17 +1606,18 @@
   function showTake(msg, hint) {
     clearTimeout(takeTimer); takeTimer = null;
     msg.classList.remove('errline', 'warnline', 'okline');
-    if (!S.done.length) {
+    const real = S.done.filter(e => !e.again);  // "Show more" answers one question, it is not "Done"
+    if (!real.length) {
       msg.textContent = 'Answers are saved automatically. "Done" tells Claude the answers can be read.';
       hint.hidden = true; return;
     }
     if (taken()) {
-      msg.textContent = '✓ The thread took the answers ' + fmtWhen(S.meta.done_read_at || S.done[S.done.length - 1].at) + '.';
+      msg.textContent = '✓ The thread took the answers ' + fmtWhen(S.meta.done_read_at || real[real.length - 1].at) + '.';
       msg.classList.add('okline'); threadLink(msg);
       hint.textContent = 'If you changed something, press "Done" again.'; hint.hidden = false; return;
     }
     // Age of the last press: from this device's own press, or (after a reload) from the server's time.
-    const age = pressedAt ? Date.now() - pressedAt : Date.now() - new Date(S.done[S.done.length - 1].at).getTime();
+    const age = pressedAt ? Date.now() - pressedAt : Date.now() - new Date(real[real.length - 1].at).getTime();
     let next = 3000;
     if (!(age < TAKE_WAIT_MS)) {
       msg.textContent = '⚠ The thread is not listening right now. Open the thread and write "answered". No need to press again.';
@@ -1114,6 +1715,7 @@
       S.meta = st.meta || {}; S.data = st.data || {questions: []}; S.prev = VERSION ? null : st.prev || null;
       S.answers = st.answers || {}; S.notes = st.notes || []; S.done = st.done || [];
       S.ro = !!st.readonly || !!VERSION || S.meta.status === 'archived';
+      S.rev = S.meta.rev || 0; S.listening = !!S.meta.listening;
       document.title = (S.data.title || 'Decision page') + ' — nod';
       renderAll();
       // The banner shows the changes on this visit only: the server marks them seen at once.

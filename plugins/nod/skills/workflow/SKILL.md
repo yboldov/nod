@@ -1,16 +1,11 @@
 ---
 name: workflow
-description: the user's working process across all projects, in two modes (Claude Code Projects, or a main session with threads) — roles, the roadmap docs/ROADMAP.md, the decision log, subagents and token economy, review before a PR, PR and merge, "merge it" and closing a topic. Use when starting work in a project, taking a new topic or idea, creating a thread or subagent, preparing a PR, receiving "merge it", or closing a topic.
+description: the user's working process across all projects, in three modes (Claude Code Projects, T3 Code threads, or a main session with threads) — roles, the roadmap docs/ROADMAP.md, the decision log, subagents and token economy, review before a PR, PR and merge, "merge it" and closing a topic. Use when starting work in a project, taking a new topic or idea, creating a thread or subagent, preparing a PR, receiving "merge it", or closing a topic.
 ---
 
 # Working process
 
-Talk to the user in the user's language, in plain words. Documents for agents (this
-skill, CLAUDE.md, prompts for threads and subagents) are in English;
-anything the user reads (chat, commits, README, roadmap, decision log,
-decision pages) is in the user's language.
-
-How a single task goes (brief, plan file, helper briefs, verification):
+How a single task goes (brief, optional plan file for large tasks, helpers, verification):
 skill `nod:task-flow`. Several threads in one project (overlap
 check, at most 3 code-writing threads, hot files, merge queue): skill
 `nod:parallel-work`.
@@ -20,24 +15,27 @@ check, at most 3 code-writing threads, hot files, merge queue): skill
 If the session-start rules are titled "Projects mode" (the session runs in
 a Claude Code Project: a coordinator in the project chat and one thread
 per topic), read `projects.md` in this folder: it holds the roles, requests
-for the user, PR and merge, logs and context rules for that mode. Otherwise
-read `standalone.md`: roles of a main session and its threads, shared
-files with one writer, PR buttons, "merge it", handoff at 500k tokens. The
-sections below apply in both modes.
+for the user, PR and merge, logs and context rules for that mode. If they
+are titled "T3 Code mode" (the session runs in T3 Code: one thread per
+topic, opened by the user), read `t3.md`. Otherwise read `standalone.md`:
+roles of a main session and its threads, shared files with one writer, PR
+buttons, "merge it", handoff at 500k tokens. The sections below apply in
+every mode.
 
-**Subagents** (Agent tool) each start from zero: a subagent re-reads what
-it needs and you then read its report. Use one when that pays: a wide
-search or reading across many files where only the conclusion matters,
-independent parts that can run in parallel, the pre-PR review. A lookup
-of a few tool calls you do yourself. They return conclusions, not file
-contents. Prompts in English.
-- Model: `haiku` for search, reading and summaries; the brief's execution
-  model for code; `opus` for the pre-PR review (see "Model by stage").
-- A subagent continues only approved work and review fixes.
+**When to delegate** (Agent tool). A subagent pays for a broad search or
+reading many files where only the conclusion matters, for independent parts
+in parallel, and for a review with fresh eyes on a sensitive change. It does
+not pay for a few tool calls, or when it would re-read what you already
+know (forced delegation cost +55% in the "Unhobbling agent harnesses"
+article, because the second agent redid the search). Always pass `model`
+(a hook requires it): search model for reading, exec model for code, plan
+model for review. Prompts in English. A subagent continues only approved
+work and review fixes.
 
 ## Roadmap `docs/ROADMAP.md`
 
-A plain file in the project repository (in the user's language, the user reads it):
+A plain file in the project repository, in the user's language (the user
+reads it); create it on first write:
 
 ```
 # Roadmap
@@ -50,13 +48,12 @@ A plain file in the project repository (in the user's language, the user reads i
 ```
 
 New ideas outside the current task go to "Next", not into the work.
-Create the file on first write if it doesn't exist.
 
-## Decision log (one file per entry, both modes)
+## Decision log (one file per entry, every mode)
 
 Once a decision page has answers and work on them has started, the thread
-writes a file in its own branch, `docs/decisions/YYYY-MM-DD-<slug>.md`
-(in the user's language; template in `projects.md`, "Logs: one file per entry"):
+writes `docs/decisions/YYYY-MM-DD-<slug>.md` in its own branch (in the
+user's language):
 
 ```
 ## <Page topic>
@@ -64,52 +61,46 @@ writes a file in its own branch, `docs/decisions/YYYY-MM-DD-<slug>.md`
 - Page or card: <link>
 ```
 
-The old `docs/DECISIONS.md` is a frozen archive: read
-it, never edit it (the gate blocks that).
+Write what the option promised, not only its label, and the page URL (the
+page is archived later). The old `docs/DECISIONS.md` is a frozen archive:
+never edit it (the gate blocks that). Before closing a topic, check that
+each promised thing was built; anything not built is said to the user
+plainly and goes to the roadmap or is dropped on their word.
 
-Write what the chosen option promised, not only its label, and put the
-page URL in the entry (the page is archived later; the entry stays the
-record of what was agreed).
-Before closing a topic, go through the entry and check that each promised
-thing was built; anything not built is said to the user plainly and goes to
-the roadmap or is dropped on their word.
-
-As soon as the work on a page is finished (answers recorded here, the
-work they asked for done or merged), archive the page (`nod.py archive
-<id>`) without asking and tell the user in one line. Never archive a page with unanswered
-questions or answers not yet in the log.
+Once the work on a page is finished (answers recorded, work done or
+merged), archive it (`nod.py archive <id>`) without asking and say so in
+one line. Never archive a page with unanswered questions or answers not yet
+in the log.
 
 ## Review before the default branch
 
-This covers every PR with code and also projects that commit code
-straight to the default branch (e.g. server settings in infra): there,
-do the work on a branch, review it, and only then put it on the default
-branch.
-**Sensitive changes get one review by a subagent at medium strictness,
-whatever their size:** access rights, keys and secrets, login, server
-settings, the kit's hooks and gates, deleting data. Use the
-`code-review` skill at `medium` if available, otherwise a reviewer agent
-asked to "find bugs in this branch's changes". Fix what it finds;
-anything debatable becomes a question on a decision page. When unsure
-whether a change is sensitive, use the subagent. Never review the same
-diff twice: a second review is only for new changes made after the first.
-**Every other change the session reviews itself:** it re-reads its own
-diff, runs the tests and writes "checked myself" in the step report.
+Rule 10 (Projects) / rule 9 (T3) / rule 8 (standalone): checking every
+"done when" item and re-reading your own diff is the review; write
+"checked myself" in the step report. A subagent review (the `code-review`
+skill at `medium` if available, otherwise a reviewer agent asked to "find
+bugs in this branch's changes"; plan model, once per diff) is added only
+when the change touches access, keys, login, server settings, the kit's
+hooks and gates, or deletes data. When unsure, use the subagent; it costs
+3–4 ordinary requests even when it finds nothing, so it is kept for what
+is worth that. Fix what it finds; anything debatable becomes a question on
+a decision page. This covers PRs and projects that commit straight to the
+default branch (e.g. infra): work on a branch, review if sensitive, then
+the default branch. Never review the same diff twice: a second review is
+only for new changes made after the first.
 
 ## Incident log, `docs/incidents/`
 
-When something went wrong and needed a fix (a broken commit in main, a
-lost answer, a wrong merge, a wasted hour), tell the user plainly right away,
-not buried in a long report. Then the thread
-writes `docs/incidents/YYYY-MM-DD-<slug>.md` in its branch (in the user's language, both
-modes; the old `docs/INCIDENTS.md` is a frozen archive). Content:
+When something went wrong and needed a fix (a broken commit in main, a lost
+answer, a wrong merge, a wasted hour), tell the user plainly right away.
+Then the thread writes `docs/incidents/YYYY-MM-DD-<slug>.md` in its branch
+(in the user's language; the old `docs/INCIDENTS.md` is a frozen archive):
 
 ```
 - what happened · what it cost · what was done so it does not happen again
 ```
 
-Fresh lines show up in the morning digest (skill `nod:digest`).
-A repeated kind of mistake is a reason to propose a new gate (skill
+Fresh lines show up in the morning digest (skill `nod:digest`). A repeated
+kind of mistake is a reason to propose a new gate (skill
 `nod:quality-gates`).
 
 ## Token economy
@@ -132,34 +123,40 @@ session start (they are not on the PATH); call each by full path, e.g.
 If the scripts are missing (plugin not loaded), fall back to git, but
 keep outputs short.
 
-**Filtered calls.** Never pull big lists: session lists with
-`mine: true` and `limit` ≤ 20; GitHub lists with `perPage` ≤ 10 and
-`minimal_output` where offered; no `git diff`/`--stat` across old
-branches (use `kit-status`); `add_repo` only for a repository the task
-needs. Don't read large files whole — search (`Grep`, partial reads).
+**Filtered calls.** Never pull big lists: session lists with `mine: true`
+and `limit` ≤ 20; GitHub lists with `perPage` ≤ 10 and `minimal_output`; no
+`git diff`/`--stat` across old branches (use `kit-status`); `add_repo` only
+for a repository the task needs. Search (`Grep`, partial reads) instead of
+reading large files whole.
 
-**Model by stage** (defaults: a session may deviate when it pays, e.g. do
-a short search itself, and says why).
-- `opus`: the task brief, the plan and the questions to the user; the
-  subagent review of sensitive changes; execution only for tasks with real uncertainty (e.g. image
-  recognition, PDF import, non-trivial canvas geometry) — and then the
-  brief says why.
-- `sonnet`: executing a written plan (forms, pages, texts, small server
-  code following existing patterns, tests); the project's main session
-  (dispatcher); routine threads (docs, small fixes, sorting branches,
-  moving lines).
+**Enforced by hooks:** an Agent call without `model` is blocked; a
+standalone session gets a reminder at ~500k context, and a standalone or
+T3 session after a break over an hour.
+
+**Model by task**. Rule 8 (Projects) / rule 7 (T3) / rule 6 (standalone)
+has the logic: a routine task in one thread on `exec`, real uncertainty in
+one thread on `plan`, only a large task split into a plan thread and an
+exec thread. In Projects, a `Models (nod): plan=…; exec=…; coord=…;
+search=…` line in the project instructions wins: `plan` for brief, plan,
+questions and the subagent review, `exec` for execution and routine
+threads, `search` for search and reading subagents (short names, `fable`
+as `opus`). No line: the table.
+- `opus`: brief, plan and questions of a large task; the subagent review;
+  execution only for tasks with real uncertainty (e.g. image recognition,
+  PDF import, non-trivial canvas geometry).
+- `sonnet`: routine work and executing a written plan (forms, pages,
+  texts, small server code following existing patterns, tests); the
+  project's main session (dispatcher).
 - `haiku`: subagents for search, reading, summaries and mechanical edits.
-- The task brief names the execution model. Pass it to the tool that creates
-  the thread; for helper subagents, the Agent tool's `model`.
+- A split task's brief names the execution model. Pass it to the tool that
+  creates the thread; for helper subagents, the Agent tool's `model`.
 - Projects: `start_thread` takes full model IDs (`claude-opus-5-5`,
   `claude-sonnet-5-5`, `claude-haiku-5-5`), not `opus`/`sonnet`. If it
   refuses, retry with the full ID; never conclude a model is unavailable
   from one refusal. Always pass a model: an omitted one inherits the
-  coordinator's, so every thread would run on its model. Recommend that
-  the user sets the project's default model for new threads to Sonnet in the
-  project settings.
+  coordinator's. The project's default model for new threads is the `exec`
+  model (set at project setup; Sonnet if no line).
 
 **Other habits.**
-- Don't work on open questions.
 - Waiting for something: end the turn and let the event wake you; never
   sleep-poll.
