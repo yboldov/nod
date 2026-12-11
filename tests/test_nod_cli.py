@@ -65,7 +65,12 @@ class Fake(BaseHTTPRequestHandler):
                 return
             if st.get("never"):
                 return self.send(204)
+            if st.get("wait_asks"):
+                return self.send(200, {"asks": st["wait_asks"]})
             return self.send(200, {"done": {"answered": 1}})
+        if self.command == "POST" and path.endswith("/messages"):
+            st["message"] = (path, body)
+            return self.send(200, {"id": "m1", "who": "claude", "text": body["text"]})
         if path.endswith("/archive"):
             return self.send(200, {"status": "archived"})
         return self.send(404, {"error": "no such page"})
@@ -133,6 +138,84 @@ class NodTest(unittest.TestCase):
         self.assertEqual(len(warns), 1)
 
     # publish
+    def test_formats_validation(self):
+        ok = {"title": "t", "questions": [
+            {"id": "m", "title": "x", "type": "multi", "options": [{"label": "A", "recommended": True}, {"label": "B", "recommended": True}]},
+            {"id": "n", "title": "x", "type": "number", "number": {"min": 1, "max": 9, "presets": [{"value": 3, "recommended": True}]}},
+            {"id": "t", "title": "x", "type": "triage", "items": [{"id": "a", "label": "A", "recommended": "later"}]}]}
+        self.assertEqual(nod.validate(ok), ([], []))
+        for q in ({"id": "x", "title": "x", "type": "poll"}, {"id": "x", "title": "x", "type": "multi"},
+                  {"id": "x", "title": "x", "type": "number", "number": {"min": 3, "max": 1}},
+                  {"id": "x", "title": "x", "type": "triage", "items": [{"id": "a", "label": "A", "recommended": "yes"}]},
+                  {"id": "x", "title": "x", "type": "triage", "items": [{"id": "a"}, {"id": "a"}]}):
+            self.assertTrue(nod.validate({"title": "t", "questions": [q]})[0], q)
+        warns = nod.validate({"title": "t", "questions": [
+            {"id": "t", "title": "x", "type": "triage", "items": [{"id": "a", "label": "A"}]}]})[1]
+        self.assertTrue(warns)
+
+    def test_formats_render(self):
+        resp = {"id": "p", "title": "T", "version": 1, "status": "open", "url": "u", "answered": 3, "total": 4,
+                "questions": [{"id": "m", "title": "Checkboxes", "type": "multi"},
+                              {"id": "n", "title": "Number", "type": "number", "unit": "lines"},
+                              {"id": "t", "title": "Triage", "type": "triage",
+                               "items": [{"id": "voice", "label": "Voice"}, {"id": "chute", "label": "Parachute"}]},
+                              {"id": "f", "title": "Field"}],
+                "answers": {"m": {"choice": "A; C", "choices": ["A", "C"], "inputs": {"C": "mine"}, "via": "accept-all"},
+                            "n": {"choice": "3 lines", "value": 3},
+                            "t": {"choice": "", "items": {"voice": {"verdict": "take", "note": "urgent"}}},
+                            "f": {"choice": "From episode", "inputs": {"From episode": "7", "Other": "old"}}}}
+        text = nod.render_answers(resp)
+        self.assertIn("Choice (several): A; C (accepted with the", text)
+        self.assertIn("Field in option \"C\": mine", text)
+        self.assertIn("Number: 3 lines", text)
+        self.assertIn("take: Voice (note: urgent)", text)
+        self.assertIn("no decision: Parachute", text)
+        self.assertIn("Choice: From episode\n    Field in option \"From episode\": 7", text)
+        self.assertIn("\"Other\": old (option not chosen)", text)
+        resp["questions"][1]["unit"] = ["line", "lines"]
+        for v, word in ((1, "line"), (4, "lines"), (12, "lines"), (21, "lines")):
+            resp["answers"]["n"]["value"] = v
+            self.assertIn("Number: %d %s" % (v, word), nod.render_answers(resp))
+
+    def test_wave2_render(self):
+        resp = {"id": "p", "title": "T", "version": 1, "status": "open", "url": "u", "answered": 3, "total": 3,
+                "questions": [{"id": "snd", "title": "Sound"},
+                              {"id": "txt", "title": "Text", "type": "text", "draft": "Wash muddy pigs on your farm"},
+                              {"id": "lay", "title": "Buttons", "type": "layout",
+                               "items": [{"id": "jump", "label": "Jump", "x": 0.7, "y": 0.7},
+                                         {"id": "coins", "label": "Coins", "x": 0.05, "y": 0.05}]}],
+                "answers": {"snd": {"choice": "A", "ratings": {"A": "up", "B": "down"}},
+                            "txt": {"choice": "edited", "text": "Wash dirty pigs on your own farm"},
+                            "lay": {"choice": "x", "positions": {"jump": {"x": 0.04, "y": 0.44}, "coins": {"x": 0.05, "y": 0.05}}}},
+                "done": [{"at": "t1", "again": "snd", "text": "brighter", "version": 1}]}
+        text = nod.render_answers(resp)
+        self.assertIn("Ratings: 👍 keep: A; 👎 drop: B", text)
+        self.assertIn("\"muddy\" -> \"dirty\"", text)
+        self.assertIn("added \"own\"", text)
+        self.assertIn("Final text:\n        Wash dirty pigs on your own farm", text)
+        self.assertIn("Jump: (0.70, 0.70) -> (0.04, 0.44), higher and to the left", text)
+        self.assertIn("Coins: not moved", text)
+        self.assertIn("\"Show more\" on question [snd]: brighter", text)
+        resp["answers"]["txt"]["text"] = resp["questions"][1]["draft"]
+        self.assertIn("no edits, the draft is accepted", nod.render_answers(resp))
+
+    def test_wave2_validation_and_media_refs(self):
+        data = {"title": "t", "questions": [
+            {"id": "s", "title": "x", "rate": True, "again": True, "media": [{"src": "v/g.mp4"}],
+             "options": [{"label": "A", "audio": "a.mp3", "recommended": True}]},
+            {"id": "t", "title": "x", "type": "text", "draft": "d"},
+            {"id": "l", "title": "x", "type": "layout", "layout": {"image": "s.png", "items": [{"id": "j", "label": "J", "x": 0.5, "y": 1}]}}]}
+        self.assertEqual(nod.validate(data), ([], []))
+        self.assertEqual(sorted(h[k] for h, k in nod.image_refs(data)), ["a.mp3", "s.png", "v/g.mp4"])
+        for q in ({"id": "t", "title": "x", "type": "text"},
+                  {"id": "l", "title": "x", "type": "layout", "layout": {"image": "s.png", "items": [{"id": "j", "label": "J", "x": 3, "y": 0}]}},
+                  {"id": "r", "title": "x", "rate": True}):
+            self.assertTrue(nod.validate({"title": "t", "questions": [q]})[0], q)
+
+    def test_number_previews_are_uploaded_pictures(self):
+        data = {"questions": [{"id": "n", "type": "number", "number": {"previews": [{"value": 1, "image": "img/a.png"}]}}]}
+        self.assertEqual([c[k] for c, k in nod.image_refs(data)], ["img/a.png"])
+
     def test_publish_uploads_pictures_and_remembers_id(self):
         (self.dir / "img").mkdir()
         (self.dir / "img" / "a.png").write_bytes(PNG)
@@ -317,6 +400,19 @@ class NodTest(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("temporarily unavailable", err)
 
+    def test_wait_reports_again_as_new_round_exit_5(self):
+        ans = json.loads(json.dumps(ANSWERS))
+        ans["done"].append({"at": "2026-11-27T11:00:00Z", "again": "where", "text": "brighter", "version": 2})
+        Fake.state.update({"answers": ans, "done_read": 1})  # the "Show more" is the only unread event
+        code, out, _ = self.run_nod("wait", "demo-ab12")
+        self.assertEqual(code, 5)
+        self.assertIn("ANOTHER ROUND", out)
+        self.assertIn("Question [where]: the user asks for new options. What to change: brighter", out)
+        Fake.state["done_read"] = 0  # a real "Done" is unread too: that wins
+        code, out, _ = self.run_nod("wait", "demo-ab12")
+        self.assertEqual(code, 0)
+        self.assertIn("DONE", out)
+
     def test_wait_reports_done_pressed_before_start(self):
         Fake.state["done_read"] = 0  # one done event, none read yet
         code, out, _ = self.run_nod("wait", "demo-ab12")
@@ -352,6 +448,54 @@ class NodTest(unittest.TestCase):
         code, out, _ = self.run_nod("wait", "demo-ab12")
         self.assertEqual(code, 0)
         self.assertIn("since=1&", [r for r in Fake.state["requests"] if "/wait" in r[1]][0][1])
+
+    # mini-threads
+    ASK = {"seq": 3, "note_id": "0123456789ab", "label": None,
+           "target": {"kind": "text", "block": "q:where", "quote": "gets lost"},
+           "thread": [{"id": "a", "who": "user", "text": "what is this?", "ask": 1, "first": True},
+                      {"id": "b", "who": "claude", "text": "It is so"},
+                      {"id": "c", "who": "user", "text": "and why?", "ask": 3}]}
+
+    def test_wait_prints_question_and_exits_4(self):
+        Fake.state["wait_asks"] = [self.ASK]
+        Fake.state["answers"] = dict(ANSWERS, asks=3, asks_read=2)
+        code, out, _ = self.run_nod("wait", "demo-ab12")
+        self.assertEqual(code, 4)
+        self.assertIn("QUESTION in a mini-thread", out)
+        self.assertIn("\"gets lost\"", out)
+        self.assertIn("User: and why?  <- question", out)
+        self.assertIn("Claude: It is so", out)
+        self.assertIn('reply demo-ab12 0123456789ab "answer text"', out)
+        self.assertIn("&asks=2", [r for r in Fake.state["requests"] if "/wait" in r[1]][0][1])
+
+    def test_wait_without_mini_thread_support_sends_no_asks(self):
+        code, _, _ = self.run_nod("wait", "demo-ab12")  # the old answers response has no asks_read
+        self.assertEqual(code, 0)
+        self.assertNotIn("asks=", [r for r in Fake.state["requests"] if "/wait" in r[1]][0][1])
+
+    def test_reply_posts_message(self):
+        code, out, _ = self.run_nod("reply", "demo-ab12", "0123456789ab", "An answer\non two lines")
+        self.assertEqual(code, 0)
+        self.assertEqual(Fake.state["message"], ("/api/agent/pages/demo-ab12/notes/0123456789ab/messages",
+                                                 {"text": "An answer\non two lines"}))
+        self.assertIn("wait demo-ab12", out)
+
+    def test_reply_reads_stdin_and_rejects_bad_input(self):
+        with mock.patch.object(nod.sys, "stdin", io.StringIO("from stdin\n")):
+            self.assertEqual(self.run_nod("reply", "demo-ab12", "0123456789ab", "-")[0], 0)
+        self.assertEqual(Fake.state["message"][1], {"text": "from stdin"})
+        self.assertEqual(self.run_nod("reply", "demo-ab12", "0123456789ab", "  ")[0], 1)
+        self.assertEqual(self.run_nod("reply", "demo-ab12", "zzz", "x")[0], 1)
+
+    def test_answers_show_threads_and_flag_pending(self):
+        notes = [dict(ANSWERS["notes"][0], id="0123456789ab", thread=self.ASK["thread"])]
+        Fake.state["answers"] = dict(ANSWERS, notes=notes)
+        code, out, _ = self.run_nod("answers", "demo-ab12")
+        self.assertEqual(code, 0)
+        self.assertIn("mini-thread, note 0123456789ab", out)
+        self.assertIn("Claude: It is so", out)
+        self.assertIn("UNANSWERED QUESTION", out)
+        self.assertEqual(out.count("what is this?"), 1)  # the note text once: the first message is not repeated
 
     def test_answers_reads_without_peek(self):
         self.run_nod("answers", "demo-ab12")

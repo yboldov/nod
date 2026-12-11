@@ -4,6 +4,7 @@
     nod.py publish <data.json> [--id ID]
     nod.py answers <id|data.json> [--save-images DIR] [--json]
     nod.py wait    <id|data.json> [--hours 2]
+    nod.py reply   <id|data.json> <note> <text|->
     nod.py list    [--status open|archived|all] [--json]
     nod.py archive <id|data.json>
     nod.py reopen  <id|data.json>
@@ -20,7 +21,8 @@ else from the file ~/.config/nod/key (Windows: %USERPROFILE%\\.config\\nod\\key)
 The key is never printed. Without a key requests go without the header (a network
 proxy of a cloud environment may add it).
 
-Exit codes: 0 done, 1 error, 2 bad usage / data, 3 `wait` ran out of time.
+Exit codes: 0 done, 1 error, 2 bad usage / data, 3 `wait` ran out of time,
+4 `wait` got a question in a mini-thread, 5 `wait` got "Show more" on one question.
 """
 import argparse
 import base64
@@ -38,7 +40,9 @@ import urllib.request
 
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,60}")
 IMAGE_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
-             ".webp": "image/webp", ".svg": "image/svg+xml"}
+             ".webp": "image/webp", ".svg": "image/svg+xml",
+             ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".m4a": "audio/mp4", ".wav": "audio/wav",
+             ".mp4": "video/mp4", ".webm": "video/webm"}
 MAX_IMAGES_BYTES = 30 * 1000 * 1000
 POLL_SECONDS = 50
 RETRY_MAX_SECONDS = 5  # a network error never delays "Done" by more than this
@@ -237,6 +241,15 @@ def local_questions(data_path):
 
 # ---------------------------------------------------------------- publish: validation
 
+QTYPES = ("choice", "multi", "number", "triage", "text", "layout")
+VERDICTS = ("take", "later", "no")
+VERDICT_LABEL = {"take": "take", "later": "later", "no": "no", None: "no decision"}
+
+
+def _is_num(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def validate(data):
     """(errors, warnings) for page data."""
     errors, warnings = [], []
@@ -262,12 +275,61 @@ def validate(data):
         seen.add(qid)
         if not str(q.get("title") or "").strip():
             errors.append("Question %s has no title" % qid)
+        qtype = q.get("type", "choice")
         options = q.get("options")
-        if options:
+        if qtype not in QTYPES:
+            errors.append("Question %s has an unknown type %r (allowed: %s)" % (qid, qtype, ", ".join(QTYPES)))
+        elif qtype == "choice" and options:
             recs = [o for o in options if isinstance(o, dict) and o.get("recommended")]
             if len(recs) != 1:
                 warnings.append("question %s has the \"recommended\" mark on %d options (exactly one is needed)"
                                 % (qid, len(recs)))
+        elif qtype == "multi":
+            if not options:
+                errors.append("Question %s with checkboxes (multi) has no options" % qid)
+            elif not any(isinstance(o, dict) and o.get("recommended") for o in options):
+                warnings.append("question %s with checkboxes has no \"recommended\" option" % qid)
+        elif qtype == "number":
+            spec = q.get("number")
+            if not isinstance(spec, dict) or not _is_num(spec.get("min")) or not _is_num(spec.get("max")) \
+                    or spec["min"] >= spec["max"]:
+                errors.append("Question %s needs number: {min, max, step, unit, presets}, min less than max" % qid)
+            else:
+                recs = [p for p in spec.get("presets") or [] if isinstance(p, dict) and p.get("recommended")]
+                if len(recs) != 1:
+                    warnings.append("question %s has the \"recommended\" mark on %d number presets (exactly one is needed)"
+                                    % (qid, len(recs)))
+        elif qtype == "triage":
+            items = q.get("items")
+            if not isinstance(items, list) or not items:
+                errors.append("Question %s (list triage) needs a list items [{id, label, desc, recommended}]" % qid)
+            else:
+                ids = [it.get("id") for it in items if isinstance(it, dict)]
+                if len(ids) != len(items) or len(set(ids)) != len(ids) or not all(
+                        isinstance(i, str) and ID_RE.fullmatch(i) for i in ids):
+                    errors.append("The items of question %s need unique ids of Latin letters, digits, - and _" % qid)
+                bad_rec = [it.get("id") for it in items if isinstance(it, dict)
+                           and it.get("recommended") not in (None,) + VERDICTS]
+                if bad_rec:
+                    errors.append("recommended of items %s of question %s: take, later or no" % (bad_rec, qid))
+                if any(isinstance(it, dict) and not it.get("recommended") for it in items):
+                    warnings.append("question %s: not every item has recommended (take, later or no)" % qid)
+        elif qtype == "text":
+            if not isinstance(q.get("draft"), str) or not q["draft"].strip():
+                errors.append("Question %s (text edit) needs draft, the text to edit" % qid)
+        elif qtype == "layout":
+            lay = q.get("layout")
+            items = lay.get("items") if isinstance(lay, dict) else None
+            if not isinstance(lay, dict) or not lay.get("image") or not isinstance(items, list) or not items:
+                errors.append("Question %s needs layout: {image, items: [{id, label, x, y}]}" % qid)
+            elif not all(isinstance(it, dict) and isinstance(it.get("id"), str) and ID_RE.fullmatch(it["id"])
+                         and it.get("label") and all(_is_num(it.get(k)) and 0 <= it[k] <= 1 for k in ("x", "y"))
+                         for it in items) or len({it.get("id") for it in items}) != len(items):
+                errors.append("Layout items of question %s: a unique id, label, x and y from 0 to 1 (share of width and height)"
+                              % qid)
+        for flag in ("rate", "again"):
+            if q.get(flag) and (qtype not in ("choice", "multi") or not options):
+                errors.append("%s works only on a question with options (choice or multi): %s" % (flag, qid))
     secs = data.get("sections")
     if secs is not None and (not isinstance(secs, list) or not all(isinstance(s, dict) for s in secs)):
         errors.append("sections must be a list of blocks {title, text, images}")
@@ -285,8 +347,20 @@ def image_refs(data):
                 raise NodError("images must be a list of objects {src, caption}", 2)
             refs.append((img, "src"))
         for opt in block.get("options") or []:
-            if isinstance(opt, dict) and opt.get("image"):
-                refs.append((opt, "image"))
+            for key in ("image", "audio", "video"):
+                if isinstance(opt, dict) and opt.get(key):
+                    refs.append((opt, key))
+        for m in block.get("media") or []:
+            if not isinstance(m, dict):
+                raise NodError("media must be a list of objects {src, caption}", 2)
+            refs.append((m, "src"))
+        layout = block.get("layout")
+        if isinstance(layout, dict) and layout.get("image"):
+            refs.append((layout, "image"))
+        number = block.get("number")
+        for pv in (number.get("previews") or []) if isinstance(number, dict) else []:
+            if isinstance(pv, dict) and pv.get("image"):
+                refs.append((pv, "image"))
     return refs
 
 
@@ -343,7 +417,7 @@ def collect_images(data, folder):
             blob = path.read_bytes()
             total += len(blob)
             if total > MAX_IMAGES_BYTES:
-                raise NodError("Images weigh more than 30 MB. Shrink them.", 2)
+                raise NodError("Images, audio and video weigh more than 30 MB. Shrink them.", 2)
             blobs[canon] = blob
         found.append((holder, key, canon))
     names = asset_names(sorted(blobs))
@@ -353,6 +427,105 @@ def collect_images(data, folder):
 
 
 # ---------------------------------------------------------------- answers text
+
+def _word_for(n, one, many):
+    return one if n == 1 else many
+
+
+def _text_changes(old, new):
+    """Word-level edits as readable lines: "was" -> "now", added, removed."""
+    import difflib
+    a, b = re.split(r"(\s+)", old), re.split(r"(\s+)", new)
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        was, now = "".join(a[i1:i2]).strip(), "".join(b[j1:j2]).strip()
+        if op == "replace" and (was or now):
+            out.append("\"%s\" -> \"%s\"" % (was, now) if was and now else ("added \"%s\"" % now if now else "removed \"%s\"" % was))
+        elif op == "delete" and was:
+            out.append("removed \"%s\"" % was)
+        elif op == "insert" and now:
+            out.append("added \"%s\"" % now)
+    return out
+
+
+def _direction(dx, dy):
+    parts = []
+    if abs(dy) >= 0.03:
+        parts.append("lower" if dy > 0 else "higher")
+    if abs(dx) >= 0.03:
+        parts.append("to the right" if dx > 0 else "to the left")
+    return " and ".join(parts) or "moved slightly"
+
+
+def _answer_lines(q, ans):
+    """The answer lines of one question, by its format."""
+    out = []
+    via = " (accepted with the \"Accept all recommendations\" button)" if ans.get("via") == "accept-all" else ""
+    qtype = q.get("type") or ("multi" if "choices" in ans else "triage" if "items" in ans
+                              else "number" if "value" in ans else "text" if "text" in ans
+                              else "layout" if "positions" in ans else "choice")
+    inputs = ans.get("inputs") or {}
+    if qtype == "multi":
+        picked = ans.get("choices") or []
+        out.append("    Choice (several): " + ("; ".join(picked) if picked else "nothing checked") + via)
+    elif qtype == "number":
+        if ans.get("value") is not None:
+            unit = q.get("unit") or (q.get("number") or {}).get("unit") or ""
+            if isinstance(unit, list) and len(unit) == 2:
+                v = ans["value"]
+                unit = _word_for(abs(int(v)), *unit) if float(v).is_integer() else unit[1]
+            out.append("    Number: %s%s%s" % (ans["value"], " " + str(unit) if unit else "", via))
+    elif qtype == "triage":
+        items = ans.get("items") or {}
+        listed = [it for it in q.get("items") or [] if isinstance(it, dict)]
+        names = {it.get("id"): it.get("label") or it.get("id") for it in listed}
+        order = [it.get("id") for it in listed] + [k for k in items if k not in names]
+        out.append("    List triage%s:" % via)
+        for iid in order:
+            it = items.get(iid) or {}
+            line = "      %s: %s" % (VERDICT_LABEL.get(it.get("verdict"), it.get("verdict")), names.get(iid, iid))
+            if it.get("note"):
+                line += " (note: %s)" % it["note"]
+            out.append(line)
+    elif qtype == "text":
+        draft = q.get("draft") or ""
+        text = ans.get("text")
+        if isinstance(text, str):
+            changes = _text_changes(draft, text) if draft else []
+            out.append("    Text edit%s: %s" % (via, "%d %s" % (len(changes), _word_for(len(changes), "change", "changes"))
+                                                if changes else "no edits, the draft is accepted"))
+            for change in changes:
+                out.append("      " + change)
+            if changes or not draft:
+                out.append("    Final text:\n        " + _indent(text, "        "))
+    elif qtype == "layout":
+        start = {it.get("id"): it for it in q.get("items") or [] if isinstance(it, dict)}
+        pos = ans.get("positions") or {}
+        out.append("    Placement%s (x, y: share of the picture width and height from the top left corner):" % via)
+        for iid in list(start) + [k for k in pos if k not in start]:
+            it, p = start.get(iid) or {}, pos.get(iid) or {}
+            name = it.get("label") or iid
+            if not p or (p.get("x"), p.get("y")) == (it.get("x"), it.get("y")):
+                out.append("      %s: not moved" % name)
+            elif "x" in it:
+                out.append("      %s: (%.2f, %.2f) -> (%.2f, %.2f), %s" % (name, it["x"], it["y"], p["x"], p["y"],
+                                                                         _direction(p["x"] - it["x"], p["y"] - it["y"])))
+            else:
+                out.append("      %s: (%.2f, %.2f)" % (name, p["x"], p["y"]))
+    elif ans.get("choice"):
+        out.append("    Choice: " + str(ans["choice"]) + via)
+    ratings = ans.get("ratings") or {}
+    if ratings:
+        ups = [k for k, v in ratings.items() if v == "up"]
+        downs = [k for k, v in ratings.items() if v == "down"]
+        out.append("    Ratings: " + "; ".join((["👍 keep: " + ", ".join(ups)] if ups else [])
+                                            + (["👎 drop: " + ", ".join(downs)] if downs else [])))
+    picked = set(ans.get("choices") or []) | {ans.get("choice")}
+    for label, text in inputs.items():
+        if text:
+            out.append("    Field in option \"%s\": %s%s" % (label, text, "" if label in picked else " (option not chosen)"))
+    return out
+
 
 def _indent(text, pad="    "):
     return ("\n" + pad).join(str(text).split("\n"))
@@ -364,6 +537,10 @@ def render_answers(resp, questions=None, saved=None):
     qs = questions or resp.get("questions") or (resp.get("data") or {}).get("questions") or []
     qs = [q for q in qs if isinstance(q, dict)]
     titles = {q.get("id"): (n, q.get("title") or "") for n, q in enumerate(qs, 1)}
+    qinfo = {q.get("id"): q for q in qs}
+    for q in resp.get("questions") or []:  # the server's summary fills what a local data.json lacks
+        if isinstance(q, dict) and q.get("id") in qinfo:
+            qinfo[q["id"]] = dict(q, **qinfo[q["id"]])
     answers = resp.get("answers") or {}
     notes = resp.get("notes") or []
     out = ["Page \"%s\" (%s), version %s, %s" % (resp.get("title") or "", resp.get("id"), resp.get("version"),
@@ -375,15 +552,12 @@ def render_answers(resp, questions=None, saved=None):
         number, title = titles.get(qid, (None, ""))
         out.append("[%s]" % qid + (" %d. %s" % (number, title) if number else ""))
         ans = answers.get(qid)
-        if not isinstance(ans, dict) or not (ans.get("choice") or ans.get("note") or ans.get("images")):
+        if not isinstance(ans, dict) or not (ans.get("choice") or ans.get("note") or ans.get("images")
+                                             or ans.get("items") or ans.get("value") is not None):
             out.append("    No answer")
             out.append("")
             continue
-        if ans.get("choice"):
-            line = "    Choice: " + str(ans["choice"])
-            if ans.get("via") == "accept-all":
-                line += " (accepted with the \"Accept all recommendations\" button)"
-            out.append(line)
+        out.extend(_answer_lines(qinfo.get(qid) or {}, ans))
         if ans.get("note"):
             out.append("    Comment: " + _indent(ans["note"], "        "))
         images = ans.get("images") or []
@@ -420,6 +594,10 @@ def render_answers(resp, questions=None, saved=None):
     if done:
         out.append("\"Done\" presses:")
         for ev in done:
+            if ev.get("again"):
+                out.append("    %s: \"Show more\" on question [%s]%s (version %s)" % (
+                    ev.get("at"), ev["again"], ": " + ev["text"] if ev.get("text") else "", ev.get("version")))
+                continue
             out.append("    %s: answered %s of %s (version %s)" % (ev.get("at"), ev.get("answered"),
                                                                   ev.get("total"), ev.get("version")))
     else:
@@ -438,21 +616,64 @@ def _block_name(block, titles):
     return {"brief": "On the task brief:", "intro": "On the intro:"}.get(block, "On block %s:" % block)
 
 
-def _note_line(note):
+def _where(note):
     target = note.get("target") or {}
-    label = LABELS.get(note.get("label"))
     if target.get("kind") == "image":
         try:
-            where = "picture %s, position (%d%%, %d%%)" % (target.get("src"), round(float(target["x"]) * 100),
-                                                         round(float(target["y"]) * 100))
+            return "picture %s, position (%d%%, %d%%)" % (target.get("src"), round(float(target["x"]) * 100),
+                                                        round(float(target["y"]) * 100))
         except (KeyError, TypeError, ValueError):
-            where = "picture %s" % target.get("src")
-    else:
-        where = "\"%s\"" % str(target.get("quote") or "").replace("\n", " ")
-    line = where + (" [%s]" % label if label else "")
+            return "picture %s" % target.get("src")
+    return "\"%s\"" % str(target.get("quote") or "").replace("\n", " ")
+
+
+def _thread_messages(note):
+    """Messages of a mini-thread without the first one, when it only repeats the note text."""
+    return [m for m in (note.get("thread") or []) if isinstance(m, dict) and not m.get("first")]
+
+
+def pending_ask(note):
+    """The last message is a question of the user that nobody answered yet."""
+    thread = [m for m in (note.get("thread") or []) if isinstance(m, dict)]
+    return bool(thread) and thread[-1].get("who") == "user" and bool(thread[-1].get("ask"))
+
+
+def _message_lines(note, pad):
+    out = []
+    for m in _thread_messages(note):
+        who = "Claude" if m.get("who") == "claude" else "User"
+        out.append("%s%s: %s" % (pad, who, _indent(m.get("text", ""), pad + "    ")))
+    return out
+
+
+def _note_line(note):
+    label = LABELS.get(note.get("label"))
+    line = _where(note) + (" [%s]" % label if label else "")
     if note.get("text"):
         line += ": " + _indent(note["text"], "        ")
+    if note.get("thread"):
+        line += "\n" + "\n".join(["        (mini-thread, note %s)" % note.get("id")] + _message_lines(note, "        "))
+        if pending_ask(note):
+            line += "\n        UNANSWERED QUESTION: answer it with the reply command (see the skill)"
     return line
+
+
+def render_ask(page_id, ask):
+    """What the session sees when the user asks something inside a mini-thread (exit code 4 of `wait`)."""
+    out = ["QUESTION in a mini-thread (page %s, note %s)" % (page_id, ask.get("note_id")),
+           "About: " + _where(ask)]
+    if ask.get("label"):
+        out[-1] += " [%s]" % LABELS.get(ask["label"], ask["label"])
+    for m in ask.get("thread") or []:
+        if not isinstance(m, dict):
+            continue
+        who = "Claude" if m.get("who") == "claude" else "User"
+        mark = "  <- question" if m.get("ask") == ask.get("seq") else ""
+        out.append("  %s: %s%s" % (who, _indent(m.get("text", ""), "      "), mark))
+    out += ["", "Answer briefly and to the point, without working on the page and without a message in the main chat:",
+            '  %s reply %s %s "answer text"' % (_self_command(), page_id, ask.get("note_id")),
+            "then run again in the background: %s wait %s" % (_self_command(), page_id)]
+    return "\n".join(out)
 
 
 def save_images(resp, page_id, folder):
@@ -595,27 +816,42 @@ def cmd_answers(args):
     return 0
 
 
-def _print_done(page_id, data_path):
-    """Reads the answers (marks the done events as read) and prints the "DONE" report."""
+def _print_done(page_id, data_path, since=None):
+    """Reads the answers (marks the done events as read) and prints the report. Returns the exit code:
+    0 for "DONE", 5 when the new events are only "Show more" (a new round of one question)."""
     full = fetch_answers(page_id)
+    new = (full.get("done") or [])[since:] if since is not None else []
+    again = [ev for ev in new if ev.get("again")]
+    if again and len(again) == len(new):
+        print("ANOTHER ROUND")
+        for ev in again:
+            print("Question [%s]: the user asks for new options.%s" % (
+                ev["again"], " What to change: " + ev["text"] if ev.get("text") else ""))
+        print("Make a new round: keep the options rated 👍, drop the ones rated 👎, add new ones; publish the same "
+              "data.json (same question id) and run wait again. The other questions of the page wait for \"Done\".")
+        print()
+        print(render_answers(full, local_questions(data_path)))
+        return 5
     print("DONE")
     print(render_answers(full, local_questions(data_path)))
+    return 0
 
 
 def cmd_wait(args):
+    """Waits for "Done" (exit 0), a question in a mini-thread (exit 4) or "Show more" (exit 5); 3 on timeout."""
     page_id, data_path = resolve_target(args.target)
     deadline = time.monotonic() + args.hours * 3600
     limit = "%g h" % args.hours
-    since, delay = None, 2
+    since, asks, delay = None, None, 2
     # Start with a peek: a "Done" pressed before we started (and not yet read) is reported at once.
     while since is None and time.monotonic() < deadline:
         try:
             peek = api("GET", "/pages/%s/answers?peek=1&claim=1%s" % (page_id, reader_query()))[1] or {}
             done = peek.get("done") or []
             if len(done) > peek.get("done_read", len(done)):
-                _print_done(page_id, data_path)
-                return 0
+                return _print_done(page_id, data_path, peek.get("done_read"))
             since = len(done)
+            asks = peek.get("asks_read")  # None: an old server without mini-threads
         except NetworkError as err:
             print("No connection (%s), will retry." % err, file=sys.stderr, flush=True)
             _sleep(delay)
@@ -626,11 +862,19 @@ def cmd_wait(args):
         poll = min(POLL_SECONDS, left)
         started = time.monotonic()
         try:
-            status, _, _ = api("GET", "/pages/%s/wait?since=%d&timeout=%d%s" % (page_id, since, poll, reader_query()),
-                               timeout=poll + 15)
+            query = "since=%d&timeout=%d%s" % (since, poll, reader_query())
+            if asks is not None:
+                query += "&asks=%d" % asks
+            status, payload, _ = api("GET", "/pages/%s/wait?%s" % (page_id, query), timeout=poll + 15)
             if status == 200:
-                _print_done(page_id, data_path)
-                return 0
+                if isinstance(payload, dict) and payload.get("done"):
+                    return _print_done(page_id, data_path, since)
+                if isinstance(payload, dict) and payload.get("asks"):
+                    print("\n\n".join(render_ask(page_id, dict(a)) for a in payload["asks"]))
+                    return 4
+                if isinstance(payload, dict) and "done" not in payload:
+                    continue  # nothing real in the answer: poll again
+                return _print_done(page_id, data_path, since)
         except NetworkError as err:
             print("No connection (%s), will retry." % err, file=sys.stderr, flush=True)
             _sleep(delay)
@@ -642,6 +886,19 @@ def cmd_wait(args):
     print("Wait time (%s) is over, \"Done\" was not pressed. If the user has answered, they will say so in chat (\"answered\"): "
           "then read the answers with the answers command." % limit)
     return 3
+
+
+def cmd_reply(args):
+    page_id, _ = resolve_target(args.target)
+    text = sys.stdin.read() if args.text == "-" else args.text
+    text = (text or "").strip()
+    if not text:
+        raise NodError("Empty answer.")
+    if not re.fullmatch(r"[0-9a-f]{12}", args.note):
+        raise NodError("Bad note id: %s (it is printed in the question and in \"answers\")." % args.note)
+    api("POST", "/pages/%s/notes/%s/messages" % (page_id, args.note), {"text": text})
+    print("Answer sent. Run again in the background: %s wait %s" % (_self_command(), page_id))
+    return 0
 
 
 def cmd_list(args):
@@ -707,10 +964,15 @@ def build_parser():
     s.add_argument("--save-images", metavar="DIR")
     s.add_argument("--json", action="store_true")
     s.set_defaults(run=cmd_answers)
-    s = sub.add_parser("wait", help="wait for \"Done\" (run it in the background)")
+    s = sub.add_parser("wait", help="wait for \"Done\" or a question in a mini-thread (run it in the background; exit 4: a question, 5: \"Show more\")")
     s.add_argument("target")
     s.add_argument("--hours", type=float, default=2.0)
     s.set_defaults(run=cmd_wait)
+    s = sub.add_parser("reply", help="answer in the mini-thread of a note (after exit 4 of wait)")
+    s.add_argument("target")
+    s.add_argument("note", help="note id")
+    s.add_argument("text", help="answer text or - (read from stdin)")
+    s.set_defaults(run=cmd_reply)
     s = sub.add_parser("list", help="list pages")
     s.add_argument("--status", choices=["open", "archived", "all"], default="open")
     s.add_argument("--json", action="store_true")

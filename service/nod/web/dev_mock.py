@@ -1,7 +1,7 @@
 """Dev-only mock of the nod browser routes (stdlib). Not used in production.
 
 Run: python3 dev_mock.py [port]   (default 8765). Serves this folder and an in-memory backend
-with sample Russian data. `?demo=<state>` on a page injects dev_demo.js (screenshots, checks).
+with sample data. `?demo=<state>` on a page injects dev_demo.js (screenshots, checks).
 """
 import json
 import re

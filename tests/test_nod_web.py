@@ -86,6 +86,15 @@ class WebStatic(unittest.TestCase):
         self.assertIn("p.thread_url", inbox)
         self.assertIn("x.hostname === 'claude.ai'", inbox)
 
+    def test_mini_thread_ui_wiring(self):
+        js = (WEB / "app.js").read_text(encoding="utf-8")
+        css = (WEB / "app.css").read_text(encoding="utf-8")
+        for needle in ("'Ask'", "/events?since=", "ask: true", "The thread is not answering right now", "'Resolved ✓'"):
+            self.assertIn(needle, js)
+        self.assertNotIn("innerHTML", js)  # messages are Claude's text: only textContent
+        self.assertIn("@media (min-width:1100px)", css)
+        self.assertIn(".sheet{", css)
+
     def test_old_version_asset_urls_carry_version(self):
         src = (WEB / "app.js").read_text(encoding="utf-8")
         m = re.search(r"const assetUrl = .*?;\n", src, re.S)

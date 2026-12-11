@@ -240,6 +240,133 @@ class Answers(Base):
         self.assertEqual((r["total"], r["answered"]), (1, 1))
 
 
+FORMATS = [
+    {"id": "m", "title": "Checkboxes", "type": "multi", "max": 2,
+     "options": [{"label": "A", "recommended": True}, {"label": "B", "recommended": True}, {"label": "C", "input": "what"}]},
+    {"id": "n", "title": "Number", "type": "number",
+     "number": {"min": 1, "max": 20, "step": 1, "unit": ["line", "lines"], "presets": [{"value": 3}, {"value": 6, "recommended": True}],
+                "previews": [{"value": 3, "image": "p3.png"}]}},
+    {"id": "t", "title": "Triage", "type": "triage",
+     "items": [{"id": "voice", "label": "Voice", "recommended": "take"}, {"id": "chute", "label": "Parachute", "recommended": "later"}]},
+]
+
+
+class Formats(Base):
+    def pub(self, qs):
+        st, r = self.agent("POST", "/pages", {"data": {"title": "t", "questions": qs}, "images": {"p3.png": b64(PNG)}})
+        return st, r
+
+    def test_valid_formats_publish(self):
+        st, r = self.pub(FORMATS)
+        self.assertEqual(st, 200, r)
+
+    def test_format_validation(self):
+        bad = [
+            {"id": "x", "title": "x", "type": "poll"},
+            {"id": "x", "title": "x", "type": "multi"},
+            {"id": "x", "title": "x", "type": "multi", "max": 5, "options": [{"label": "A"}]},
+            {"id": "x", "title": "x", "type": "number"},
+            {"id": "x", "title": "x", "type": "number", "number": {"min": 5, "max": 5}},
+            {"id": "x", "title": "x", "type": "number", "number": {"min": 1, "max": 5, "presets": [{"value": 9}]}},
+            {"id": "x", "title": "x", "type": "number", "number": {"min": 1, "max": 5, "previews": [{"value": 2, "image": "no.png"}]}},
+            {"id": "x", "title": "x", "type": "triage", "items": []},
+            {"id": "x", "title": "x", "type": "triage", "items": [{"id": "a", "label": "A"}, {"id": "a", "label": "B"}]},
+            {"id": "x", "title": "x", "type": "triage", "items": [{"id": "a", "label": "A", "recommended": "maybe"}]},
+            {"id": "x", "title": "x", "options": [{"label": "A", "input": 5}]},
+            {"id": "x", "title": "x", "type": "number", "number": {"min": 1, "max": 5, "unit": ["a", "b", "c"]}},
+        ]
+        for q in bad:
+            self.assertEqual(self.pub([q])[0], 400, q)
+
+    def test_structured_answers_and_summary(self):
+        pid = self.pub(FORMATS)[1]["id"]
+        put = lambda qid, body: self.br("PUT", f"/api/pages/{pid}/answers/{qid}", body)
+        st, a = put("m", {"choice": "A; C", "choices": ["A", "C"], "inputs": {"C": "mine"}})
+        self.assertEqual((st, a["choices"], a["inputs"]), (200, ["A", "C"], {"C": "mine"}))
+        st, a = put("m", {"note": "more"})  # fields left out are kept
+        self.assertEqual((a["choices"], a["inputs"], a["note"]), (["A", "C"], {"C": "mine"}, "more"))
+        self.assertEqual(put("n", {"choice": "3 lines", "value": 3})[0], 200)
+        st, a = put("t", {"choice": "", "items": {"voice": {"verdict": "take"}}})
+        self.assertEqual(a["items"], {"voice": {"verdict": "take", "note": ""}})
+        for body in ({"choices": "A"}, {"choices": [1]}, {"value": "3"}, {"value": True}, {"inputs": {"A": 1}},
+                     {"items": {"voice": {"verdict": "maybe"}}}, {"items": {"bad id": {}}}, {"items": []}):
+            self.assertEqual(put("t", body)[0], 400, body)
+        r = self.agent("GET", f"/pages/{pid}/answers")[1]
+        self.assertEqual(r["answered"], 2)  # the triage has no summary yet: not every item decided
+        qs = {q["id"]: q for q in r["questions"]}
+        self.assertEqual(qs["m"]["type"], "multi")
+        self.assertEqual(qs["n"]["unit"], ["line", "lines"])
+        self.assertEqual(qs["t"]["items"], [{"id": "voice", "label": "Voice"}, {"id": "chute", "label": "Parachute"}])
+        self.assertEqual(r["answers"]["n"]["value"], 3)
+
+
+MP3 = b"ID3\x03\x00" + b"\0" * 32
+MP4 = b"\0\0\0\x18ftypisom" + b"\0" * 32
+WAVE2 = [
+    {"id": "snd", "title": "Sound", "rate": True, "again": True, "media": [{"src": "v.mp4", "caption": "game"}],
+     "options": [{"label": "A", "audio": "a.mp3", "recommended": True}, {"label": "B", "video": "v.mp4"}]},
+    {"id": "txt", "title": "Text", "type": "text", "draft": "Wash muddy pigs"},
+    {"id": "lay", "title": "Buttons", "type": "layout",
+     "layout": {"image": "s.png", "items": [{"id": "jump", "label": "Jump", "x": 0.7, "y": 0.7}]}},
+]
+
+
+class Wave2(Base):
+    def pub(self, qs, images=None):
+        imgs = {"a.mp3": b64(MP3), "v.mp4": b64(MP4), "s.png": b64(PNG)}
+        imgs.update(images or {})
+        return self.agent("POST", "/pages", {"data": {"title": "t", "questions": qs}, "images": imgs})
+
+    def test_publish_and_media_sniffing(self):
+        st, r = self.pub(WAVE2)
+        self.assertEqual(st, 200, r)
+        self.assertEqual(self.pub(WAVE2, {"a.mp3": b64(PNG)})[0], 400)  # a picture named .mp3
+        st, resp, body = self.req("GET", f"/p/{r['id']}/asset/a.mp3", headers={"X-User": "owner"})
+        self.assertEqual((st, resp.getheader("Content-Type"), resp.getheader("Accept-Ranges")), (200, "audio/mpeg", "bytes"))
+        st, resp, body = self.req("GET", f"/p/{r['id']}/asset/a.mp3", headers={"X-User": "owner", "Range": "bytes=2-5"})
+        self.assertEqual((st, body, resp.getheader("Content-Range")), (206, MP3[2:6], f"bytes 2-5/{len(MP3)}"))
+        st, resp, body = self.req("GET", f"/p/{r['id']}/asset/a.mp3", headers={"X-User": "owner", "Range": "bytes=-3"})
+        self.assertEqual((st, body), (206, MP3[-3:]))
+        self.assertEqual(self.req("GET", f"/p/{r['id']}/asset/a.mp3", headers={"X-User": "owner", "Range": "bytes=999-"})[0], 416)
+
+    def test_wave2_validation(self):
+        bad = [
+            {"id": "x", "title": "x", "options": [{"label": "A", "audio": "s.png"}]},
+            {"id": "x", "title": "x", "options": [{"label": "A", "image": "a.mp3"}]},
+            {"id": "x", "title": "x", "media": [{"src": "s.png"}]},
+            {"id": "x", "title": "x", "rate": True},
+            {"id": "x", "title": "x", "again": "yes", "options": [{"label": "A"}]},
+            {"id": "x", "title": "x", "type": "triage", "again": True, "items": [{"id": "a", "label": "A"}]},
+            {"id": "x", "title": "x", "type": "text"},
+            {"id": "x", "title": "x", "type": "layout", "layout": {"image": "a.mp3", "items": [{"id": "a", "label": "A", "x": 0, "y": 0}]}},
+            {"id": "x", "title": "x", "type": "layout", "layout": {"image": "s.png", "items": [{"id": "a", "label": "A", "x": 2, "y": 0}]}},
+            {"id": "x", "title": "x", "type": "layout", "layout": {"image": "s.png", "items": []}},
+        ]
+        for q in bad:
+            self.assertEqual(self.pub([q])[0], 400, q)
+
+    def test_wave2_answers_summary_and_again(self):
+        pid = self.pub(WAVE2)[1]["id"]
+        put = lambda qid, body: self.br("PUT", f"/api/pages/{pid}/answers/{qid}", body)
+        st, a = put("snd", {"ratings": {"A": "up", "B": "down"}})
+        self.assertEqual((st, a["ratings"]), (200, {"A": "up", "B": "down"}))
+        self.assertEqual(put("txt", {"choice": "edited", "text": "Wash dirty pigs"})[1]["text"], "Wash dirty pigs")
+        st, a = put("lay", {"choice": "moved", "positions": {"jump": {"x": 0.1, "y": 0.4}}})
+        self.assertEqual(a["positions"], {"jump": {"x": 0.1, "y": 0.4}})
+        for qid, body in (("snd", {"ratings": {"A": "meh"}}), ("txt", {"text": 5}),
+                          ("lay", {"positions": {"jump": {"x": 1.5, "y": 0}}}), ("lay", {"positions": {"jump": {"x": 0}}})):
+            self.assertEqual(put(qid, body)[0], 400, body)
+        qs = {q["id"]: q for q in self.agent("GET", f"/pages/{pid}/answers")[1]["questions"]}
+        self.assertEqual(qs["txt"]["draft"], "Wash muddy pigs")
+        self.assertEqual(qs["lay"]["items"], [{"id": "jump", "label": "Jump", "x": 0.7, "y": 0.7}])
+        self.assertEqual(self.br("POST", f"/api/pages/{pid}/done", {"again": "txt"})[0], 400)  # no "again" there
+        st, r = self.br("POST", f"/api/pages/{pid}/done", {"again": "snd", "text": "brighter"})
+        self.assertEqual((st, r["done"][-1]["again"], r["done"][-1]["text"]), (200, "snd", "brighter"))
+        st, w = self.agent("GET", f"/pages/{pid}/wait?since=0&timeout=1")
+        self.assertEqual(w["done"][-1]["again"], "snd")
+        self.assertEqual(self.br("POST", f"/api/pages/{pid}/done")[0], 200)  # plain "Done" without a body
+
+
 class Notes(Base):
     def test_add_delete(self):
         pid = self.publish()["id"]
@@ -261,6 +388,129 @@ class Notes(Base):
         for body in ({"target": t, "label": "bogus", "text": "x"}, {"target": t, "label": None, "text": ""},
                      {"target": {"kind": "image", "block": "b", "src": "s", "x": 2, "y": 0}, "text": "x"},
                      {"target": "x", "text": "x"}, {"label": "good"}):
+            self.assertEqual(self.br("POST", f"/api/pages/{pid}/notes", body)[0], 400, body)
+
+
+T_TEXT = {"kind": "text", "block": "q:q1", "quote": "word", "prefix": "", "suffix": ""}
+T_IMG = {"kind": "image", "block": "q:q1", "src": "a.png", "x": 0.5, "y": 0.5}
+
+
+class MiniThreads(Base):
+    def ask(self, pid, text="what is this?", target=T_TEXT):
+        st, n = self.br("POST", f"/api/pages/{pid}/notes", {"target": target, "label": None, "text": text, "ask": True})
+        self.assertEqual(st, 200, n)
+        return n
+
+    def test_ask_creates_thread_and_wakes_wait(self):
+        pid = self.publish()["id"]
+        n = self.ask(pid)
+        self.assertEqual([(m["who"], m["ask"], m.get("first")) for m in n["thread"]], [("user", 1, True)])
+        st, r = self.agent("GET", f"/pages/{pid}/wait?since=0&asks=0&timeout=1")
+        self.assertEqual(st, 200)
+        self.assertNotIn("done", r)
+        self.assertEqual([(a["seq"], a["note_id"]) for a in r["asks"]], [(1, n["id"])])
+        # the same call is the claim: the next one with the new cursor times out
+        self.assertEqual(self.agent("GET", f"/pages/{pid}/wait?since=0&asks=1&timeout=0")[0], 204)
+        notes = self.br("GET", f"/api/pages/{pid}/state")[1]["notes"]
+        self.assertTrue(notes[0]["thread"][0]["claimed_at"])
+
+    def test_deleted_question_does_not_wake_wait(self):
+        pid = self.publish()["id"]
+        n = self.ask(pid)
+        self.br("DELETE", f"/api/pages/{pid}/notes/{n['id']}")
+        self.assertEqual(self.agent("GET", f"/pages/{pid}/wait?since=0&asks=0&timeout=1")[0], 204)
+
+    def test_old_wait_does_not_mark_listening(self):
+        pid = self.publish()["id"]
+        self.agent("GET", f"/pages/{pid}/wait?since=0&timeout=0")
+        self.assertFalse(self.br("GET", f"/api/pages/{pid}/state")[1]["meta"]["listening"])
+
+    def test_old_cli_without_asks_is_not_woken(self):
+        pid = self.publish()["id"]
+        self.ask(pid)
+        self.assertEqual(self.agent("GET", f"/pages/{pid}/wait?since=0&timeout=0")[0], 204)
+
+    def test_wait_blocks_until_question(self):
+        pid = self.publish()["id"]
+        n = self.ask(pid, "first")
+        out = {}
+
+        def waiter():
+            out["r"] = self.agent("GET", f"/pages/{pid}/wait?since=0&asks=1&timeout=10")
+
+        t = threading.Thread(target=waiter)
+        t.start()
+        time.sleep(0.4)
+        self.assertEqual(self.br("POST", f"/api/pages/{pid}/notes/{n['id']}/messages", {"text": "more", "ask": True})[0], 200)
+        t.join(5)
+        st, r = out["r"]
+        self.assertEqual((st, [a["seq"] for a in r["asks"]]), (200, [2]))
+        self.assertEqual([m["text"] for m in r["asks"][0]["thread"]], ["first", "more"])
+
+    def test_reply_and_events(self):
+        pid = self.publish()["id"]
+        n = self.ask(pid, target=T_IMG)
+        rev = self.br("GET", f"/api/pages/{pid}/events?since=0&timeout=0")[1]
+        self.assertEqual(len(rev["notes"]), 1)
+        st, m = self.agent("POST", f"/pages/{pid}/notes/{n['id']}/messages", {"text": "It is so"})
+        self.assertEqual((st, m["who"]), (200, "claude"))
+        self.assertNotIn("ask", m)
+        ev = self.br("GET", f"/api/pages/{pid}/events?since={rev['rev']}&timeout=2")[1]
+        self.assertGreater(ev["rev"], rev["rev"])
+        self.assertEqual([x["who"] for x in ev["notes"][0]["thread"]], ["user", "claude"])
+        # nothing new: no notes in the answer after the timeout
+        quiet = self.br("GET", f"/api/pages/{pid}/events?since={ev['rev']}&timeout=0")[1]
+        self.assertNotIn("notes", quiet)
+
+    def test_listening_flag(self):
+        pid = self.publish()["id"]
+        self.assertFalse(self.br("GET", f"/api/pages/{pid}/state")[1]["meta"]["listening"])
+        self.agent("GET", f"/pages/{pid}/wait?since=0&asks=0&timeout=0")
+        meta = self.br("GET", f"/api/pages/{pid}/state")[1]["meta"]
+        self.assertTrue(meta["listening"])
+        self.assertNotIn("listen_at", meta)
+
+    def test_ask_on_existing_note_and_limits(self):
+        pid = self.publish()["id"]
+        st, n = self.br("POST", f"/api/pages/{pid}/notes", {"target": T_TEXT, "label": "unclear", "text": "a"})
+        self.assertNotIn("thread", n)
+        url = f"/api/pages/{pid}/notes/{n['id']}/messages"
+        self.assertEqual(self.br("POST", url, {"text": "  "})[0], 400)
+        self.assertEqual(self.br("POST", url, {"text": "x" * 5001})[0], 400)
+        self.assertEqual(self.br("POST", url, {"text": "x", "ask": "yes"})[0], 400)
+        self.assertEqual(self.br("POST", f"/api/pages/{pid}/notes/{'0' * 12}/messages", {"text": "x"})[0], 404)
+        self.assertEqual(self.br("POST", url, {"text": "x", "ask": True})[1]["ask"], 1)
+        for _ in range(nod.THREAD_MAX - 1):
+            self.assertEqual(self.br("POST", url, {"text": "x"})[0], 200)
+        self.assertEqual(self.br("POST", url, {"text": "x"})[0], 409)
+        # only the browser can ask: the agent's `ask` is ignored
+        n2 = self.ask(pid)
+        m = self.agent("POST", f"/pages/{pid}/notes/{n2['id']}/messages", {"text": "ok", "ask": True})[1]
+        self.assertNotIn("ask", m)
+
+    def test_answers_report_claims_questions(self):
+        pid = self.publish()["id"]
+        self.ask(pid)
+        r = self.agent("GET", f"/pages/{pid}/answers?peek=1")[1]
+        self.assertEqual((r["asks"], r["asks_read"]), (1, 0))
+        r = self.agent("GET", f"/pages/{pid}/answers")[1]
+        self.assertEqual((r["asks"], r["asks_read"]), (1, 1))
+        self.assertTrue(r["notes"][0]["thread"][0]["claimed_at"])
+
+    def test_archived_is_read_only(self):
+        pid = self.publish()["id"]
+        n = self.ask(pid)
+        self.agent("POST", f"/pages/{pid}/archive")
+        url = f"/pages/{pid}/notes/{n['id']}/messages"
+        self.assertEqual(self.agent("POST", url, {"text": "x"})[0], 409)
+        self.assertEqual(self.br("POST", f"/api{url}", {"text": "x", "ask": True})[0], 409)
+        self.assertEqual(self.br("POST", f"/api/pages/{pid}/notes", {"target": T_TEXT, "text": "q", "ask": True})[0], 409)
+
+    def test_bad_ask(self):
+        pid = self.publish()["id"]
+        for body in ({"target": T_TEXT, "label": None, "text": "", "ask": True},
+                     {"target": T_TEXT, "label": "good", "text": "", "ask": True},
+                     {"target": T_TEXT, "label": None, "text": "x", "ask": "yes"}):
             self.assertEqual(self.br("POST", f"/api/pages/{pid}/notes", body)[0], 400, body)
 
 
