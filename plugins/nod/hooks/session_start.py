@@ -35,7 +35,8 @@ def main():
     root = os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(HOOKS)
     projects = (os.environ.get("CLAUDE_CODE_PROJECTS_SESSION") == "1"
                 or os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "remote_projects")
-    rules = "PROJECTS.md" if projects else "RULES.md"
+    t3 = bool(os.environ.get("T3CODE_THREAD_ID"))
+    rules = "PROJECTS.md" if projects else "T3.md" if t3 else "RULES.md"
     with open(os.path.join(root, "rules", rules), encoding="utf-8") as f:
         sys.stdout.write(f.read())
     print_profile()

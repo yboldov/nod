@@ -66,7 +66,7 @@ def report(root):
 
 
 def unsigned(root):
-    """root, if the draft autosave would fail there for lack of a git identity."""
+    """root, if commits would fail there for lack of a git identity."""
     try:
         if ks.refusal(root) or not ks.ok(root, "config", "--get", "remote.origin.url"):
             return None
@@ -86,8 +86,7 @@ def main():
         print("nod sync check (nothing was pulled):")
         print("\n".join(lines))
     if nameless:
-        print("nod WARNING: git has no identity (user.name / user.email), so commits fail and "
-              "draft autosave saves nothing in:")
+        print("nod WARNING: git has no identity (user.name / user.email), so commits fail in:")
         print("\n".join("- " + root for root in nameless))
         print("Tell the user at the start of your first reply, in the user's language, and give them these commands to run "
               "once with their own values: git config --global user.name \"NAME\" and "

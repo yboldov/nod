@@ -178,8 +178,8 @@ def scan(root, tip, commits, draft):
         problems.append("files larger than 5 MB: " + ", ".join(big[:10]))
     shared = gates.shared_changed(root, introduced, content)[0]
     if shared:
-        problems.append("shared files changed on a topic branch (rule 15, send the lines to the main "
-                        "session): " + ", ".join(shared))
+        problems.append("shared files changed on a topic branch (rule 15; they go to the default branch, "
+                        "via the main session or, in T3 mode, by the thread itself): " + ", ".join(shared))
     frozen = gates.shared_changed(root, introduced, content, kg.is_frozen)[0]
     if frozen:
         problems.append("frozen archive edited on a topic branch (rule 15, write a new file in "
