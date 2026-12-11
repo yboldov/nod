@@ -364,6 +364,9 @@ class Wave2(Base):
         self.assertEqual((st, r["done"][-1]["again"], r["done"][-1]["text"]), (200, "snd", "brighter"))
         st, w = self.agent("GET", f"/pages/{pid}/wait?since=0&timeout=1")
         self.assertEqual(w["done"][-1]["again"], "snd")
+        for bad in ("nan", "inf", "x"):  # a non-finite timeout would spin a server thread
+            self.assertEqual(self.agent("GET", f"/pages/{pid}/wait?since=0&timeout={bad}")[0], 400, bad)
+            self.assertEqual(self.br("GET", f"/api/pages/{pid}/events?timeout={bad}")[0], 400, bad)
         self.assertEqual(self.br("POST", f"/api/pages/{pid}/done")[0], 200)  # plain "Done" without a body
 
 

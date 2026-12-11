@@ -1209,6 +1209,15 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             raise HttpError(400, "The request body is not JSON")
 
+    def _timeout(self, cap: float) -> float:
+        try:
+            t = float(self._q("timeout", "25"))
+        except ValueError:
+            raise HttpError(400, "Bad parameter timeout")
+        if not _num(t):
+            raise HttpError(400, "Bad parameter timeout")
+        return min(max(t, 0.0), cap)
+
     def _q(self, key: str, default: str | None = None) -> str | None:
         v = self.query.get(key)
         return v[0] if v else default
@@ -1251,10 +1260,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def a_wait(self, pid: str) -> None:
         since = self._int("since", 0)
-        try:
-            timeout = min(max(float(self._q("timeout", "25")), 0.0), 55.0)
-        except ValueError:
-            raise HttpError(400, "Bad parameter timeout")
+        timeout = self._timeout(55.0)
         reader = self._reader()
         asks = self._int("asks", None)
         self.store.claim(pid, reader, listen=asks is not None)
@@ -1344,10 +1350,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, self.store.add_message(pid, nid, self.read_json(), "user"))
 
     def b_events(self, pid: str) -> None:
-        try:
-            timeout = min(max(float(self._q("timeout", "25")), 0.0), 40.0)
-        except ValueError:
-            raise HttpError(400, "Bad parameter timeout")
+        timeout = self._timeout(40.0)
         self.send_json(200, self.store.events(pid, self._int("since", 0) or 0, timeout))
 
     def b_note_del(self, pid: str, nid: str) -> None:
