@@ -40,6 +40,12 @@ When a new large topic appears (not a clarification of the current task):
    of its first message.
 
 
+## Mini-thread questions
+
+A question from a mini-thread (`wait` exit 4) goes to the thread that runs
+that page's `wait`: it answers with `nod.py reply` and restarts `wait`; the
+main session is not involved ("Mini-threads" in `SKILL.md`).
+
 ## After the work
 
 Once all questions on a page are answered and the work is taken, record the

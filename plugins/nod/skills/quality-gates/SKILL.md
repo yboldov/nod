@@ -12,15 +12,14 @@ mistake as early and as cheaply as possible:
    before `git commit` / `git push` the nod hook blocks conflict
    markers, things that look like keys, shared files in a topic branch,
    files over 5 MB (`hooks/gates.py`).
-2. **Review** before every PR — a subagent for sensitive changes, the
-   session itself for the rest; already a rule (skill
-   `nod:workflow`).
+2. **Review**: the "done when" check, plus a subagent for sensitive
+   changes (skill `nod:workflow`).
 3. **CI on GitHub** — per project. This skill sets it up.
-4. **the user's own look** — screenshots in the PR description for UI changes.
+4. **The user's own look** — screenshots in the PR description for UI changes.
 
 ## Step 1. Inspect the project (cheap)
 
-Use a `haiku` subagent or a few `Glob` calls; read only manifest files.
+A few `Glob` calls are usually enough; read only manifest files.
 Look for:
 
 | Found | Stack | Candidate checks |
@@ -86,8 +85,8 @@ After the answers, on a topic branch:
 
 ## Step 4. PR
 
-Usual flow (review, PR buttons). In the PR description, in
-the user's language: which checks were added and what each catches. Watch the PR until
+Usual flow (review as in `nod:workflow`, PR buttons). In the PR description,
+in the user's language: which checks were added and what each catches. Watch the PR until
 the new checks are green.
 
 ## Later
