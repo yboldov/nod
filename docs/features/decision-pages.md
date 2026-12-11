@@ -54,6 +54,44 @@ visible; without a key no page can be created.
 - The list of all pages is the service's start page (waiting, answered,
   archive).
 
+## Question formats
+
+Besides picking one of 2–4 options, a question can be:
+
+- **Checkboxes** (`multi`): pick several options; "recommended" marks a
+  whole set.
+- **Number** (`number`): a slider, a field, 2–3 presets and optional
+  preview pictures of the result.
+- **A field inside an option** (`input`): "From episode ___" or
+  "Other: ___"; typing in the field picks the option.
+- **List triage** (`triage`): each item gets "take / later / no" and a note;
+  "later" items go to the roadmap.
+- **Text edit** (`text`): the agent's draft in a field and a "What changed"
+  tab; the agent gets the final text and the list of edits.
+- **Placement** (`layout`): drag elements over a screenshot with a finger,
+  the mouse or the arrow keys; the agent gets the new positions.
+- **Sound and video** in an option or under a question (files uploaded with
+  the page).
+- **Rating and another round** (`rate`, `again`): 👍/👎 on each option and a
+  "None of these fit: show more" button that wakes the agent at once
+  (`nod.py wait` exits with code 5) while the other questions keep waiting
+  for "Done".
+
+"Accept all recommendations" works in every format. The agent picks the
+format from a table in the skill; fields and examples are in
+`plugins/nod/skills/decision-pages/formats.md`.
+
+## Mini-threads in notes
+
+Next to "Save", a note has "Ask". The question becomes a mini-thread: the
+same background `nod.py wait` that waits for "Done" exits with code 4 and
+prints the question with its quote; the session answers with
+`nod.py reply <id> <note-id> "text"` and starts `wait` again. The page gets
+the reply without reloading. Statuses: "Sent" → "Claude is reading…" → the
+reply; if no `wait` listens for 90 seconds, the question is kept and
+arrives with "Done". On a wide screen the thread sits in a column on the
+right; on a phone it opens as a sheet from the bottom.
+
 ## What happens to a page afterwards
 
 When the answers are recorded in `docs/decisions/` and the work is done, the

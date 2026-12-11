@@ -11,7 +11,7 @@ their short messages.
 |---|---|
 | Session start | The general rules are printed. For the current repository (or repositories directly inside the current folder, up to 20): one `git fetch` and a line if the branch is behind GitHub, has diverged, or the default branch has uncommitted changes. **Nothing is pulled and no files change.** If git has no identity (name and email), Claude is warned so it says so at once. If all is fine, it stays silent. |
 | After a file edit | Remembers which repository was edited. |
-| After every Claude reply | Draft: a `draft: autosave` commit and a push to GitHub. |
+| After every Claude reply | Nothing. Draft autosave is off: sessions commit and push their `claude/*` branch themselves at the end of each step. The code (`autosave.py`) stays; the sections below describe it in case it is turned back on in `hooks.json` (a `Stop` hook). |
 
 ## When a draft is made
 
@@ -86,7 +86,7 @@ run** for drafts and sync checks.
   `sh`);
 - Python 3.7 or newer. The launcher `hooks/run.sh` tries `python3`,
   `python`, `py -3` and skips the Microsoft Store stub. Without Python the
-  rules still print, but checks and drafts are off, with a warning.
+  rules still print, but checks are off, with a warning.
 
 On Windows 11 the hook tests pass except one: the no-Python launch test
 can't run on Windows (its stripped environment has no `tr`).

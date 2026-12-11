@@ -1,6 +1,7 @@
 # Projects mode
 
-The kit works in two modes. A session learns which one at start.
+The kit works in three modes (the third is T3 Code, see `t3-mode.md`). A
+session learns which one at start.
 
 **How the mode is chosen.** If the session has
 `CLAUDE_CODE_PROJECTS_SESSION=1` or `CLAUDE_CODE_ENTRYPOINT=remote_projects`

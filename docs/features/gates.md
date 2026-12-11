@@ -39,3 +39,25 @@ It parses text; it doesn't intercept git itself:
 Only with the owner's permission: `KIT_ALLOW=<check>` in the command. In
 PowerShell, as a trailing comment (`git commit -m x # KIT_ALLOW=size`) or
 `$env:KIT_ALLOW='size'; git commit …`.
+
+## Token guards
+
+Two hooks turn text rules into reminders. They only advise, except that a
+subagent without a model is blocked.
+
+- **`agent_model.py`** (PreToolUse, `Agent|Task`). A subagent call without
+  `model` is blocked with a hint: `haiku` for search and reading, `sonnet`
+  for executing a plan, `opus` for a pre-PR review or real uncertainty.
+  `fork` and named subagent types (their definition sets the model) pass.
+  Works in every mode. If the project instructions hold a
+  `Models (nod): …` line (written by the setup in Projects mode), the hint
+  names that project's models.
+- **`context_guard.py`** (UserPromptSubmit, not in Projects mode). Reads the
+  tail of the session transcript. At 500k tokens of context or more it
+  reminds Claude to offer a handoff note and a fresh session (repeated only
+  every +100k). If the last answer is over an hour old and the context is
+  150k or more, it warns that the prompt cache has expired and this turn
+  re-reads the whole context. In T3 Code mode only the second reminder
+  runs: the platform compacts context.
+
+Any internal error lets the call through silently.
