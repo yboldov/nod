@@ -577,6 +577,8 @@ def render_answers(resp, questions=None, saved=None):
             out.append("  " + _block_name(block, titles))
             for note in items:
                 out.append("    - " + _note_line(note))
+                for path in saved.get("drawing-" + str(note.get("id")), []):
+                    out.append("      " + path)
         out.append("")
 
     general = answers.get("_general")
@@ -619,11 +621,15 @@ def _block_name(block, titles):
 def _where(note):
     target = note.get("target") or {}
     if target.get("kind") == "image":
+        where = "picture " + str(target.get("src"))
+        if target.get("context"):
+            where += " · " + str(target["context"])
+        if target.get("drawing"):
+            return where + " · drawing " + str(note.get("id")) + " (--save-images DIR)"
         try:
-            return "picture %s, position (%d%%, %d%%)" % (target.get("src"), round(float(target["x"]) * 100),
-                                                        round(float(target["y"]) * 100))
+            return where + ", position (%d%%, %d%%)" % (round(float(target["x"]) * 100), round(float(target["y"]) * 100))
         except (KeyError, TypeError, ValueError):
-            return "picture %s" % target.get("src")
+            return where
     return "\"%s\"" % str(target.get("quote") or "").replace("\n", " ")
 
 
@@ -681,7 +687,12 @@ def save_images(resp, page_id, folder):
     folder = pathlib.Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     saved = {}
-    for qid, ans in (resp.get("answers") or {}).items():
+    entries = list((resp.get("answers") or {}).items())
+    for note in resp.get("notes") or []:
+        drawing = (note.get("target") or {}).get("drawing")
+        if drawing:
+            entries.append(("drawing-" + str(note["id"]), {"images": [drawing]}))
+    for qid, ans in entries:
         if not isinstance(ans, dict):
             continue
         for n, uid in enumerate(ans.get("images") or [], 1):

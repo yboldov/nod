@@ -160,7 +160,7 @@
     const row = btn('', 'nt row', () => openThread(n));
     row.dataset.nid = n.id;
     if (n.target.kind === 'text') row.append(quoteEl(n, 'span'));
-    else { const h = el('span'); h.append(el('span', 'n', String(num)), document.createTextNode(' · mark on the picture')); row.append(h); }
+    else { const h = el('span'); h.append(el('span', 'n', String(num)), document.createTextNode((' · ' + (n.target.context || 'Picture')))); row.append(h); }
     if (n.label) row.append(el('span', 'lab ' + n.label, LABELS[n.label] || n.label));
     const msgs = (n.thread || []).filter(m => !m.first);
     const answers = msgs.filter(m => m.who === 'claude').length;
@@ -181,6 +181,7 @@
     if (n.text) head.append(document.createTextNode(n.text));
     if (n.target.kind === 'text') body.append(quoteEl(n, 'div'));
     body.append(head);
+    notePicture(body, n.target);
     if (hasThread(n)) body.append(threadBox(n));
     else if (!S.ro) body.append(btn('Ask Claude', 'linkbtn askmore', () => openThread(n)));
     d.append(body);
@@ -215,10 +216,10 @@
   }
   function drawPins(key) {
     let num = 0;
-    const pins = S.notes.filter(n => n.target.block === key && n.target.kind === 'image').map(n => ({src: n.target.src, x: n.target.x, y: n.target.y, n: ++num}));
+    const pins = S.notes.filter(n => n.target.block === key && n.target.kind === 'image').map(n => ({...n.target, n: ++num}));
     for (const {layer, src} of reg.layers[key] || []) {
       layer.replaceChildren();
-      for (const p of pins) if (p.src === src) layer.append(pin(p.x, p.y, String(p.n), false));
+      for (const p of pins) if (p.src === src && !p.context && !p.drawing) layer.append(pin(p.x, p.y, String(p.n), false));
       const pp = S.pendingPin;
       if (pp && pp.key === key && pp.src === src) layer.append(pin(pp.x, pp.y, '+', true));
     }
@@ -230,14 +231,72 @@
     return p;
   }
   const COARSE = !!(window.matchMedia && matchMedia('(pointer: coarse)').matches);
+  // Keep the source and option separate. The same file can occur in several answers.
+  function picture(key, name, caption, context = '') {
+    return {key, name, caption, context, src: assetUrl(name)};
+  }
+  function pictureTarget(im, x, y) {
+    const target = {kind:'image', block:im.key, src:im.name, x, y};
+    if (im.context) target.context = im.context;
+    return target;
+  }
+  function drawingPreview(src, caption) {
+    const b = btn('', 'drawingPreview', () => openLightbox([{src, caption}], 0));
+    const img = el('img');
+    img.onload = layoutColumn;
+    img.src = src;
+    img.alt = caption || 'View drawing';
+    b.append(img);
+    return b;
+  }
+  function notePicture(body, target) {
+    if (target.context) body.append(el('div','hint',target.context));
+    if (target.drawing) body.append(drawingPreview(uploadUrl(target.drawing), target.context));
+  }
+  function paintViewerPins() {
+    lb.pins.replaceChildren();
+    const im = lb.list[lb.i];
+    if (!im?.key) return;
+    let number = 0;
+    for (const n of S.notes) {
+      const t = n.target;
+      if (t.kind !== 'image' || t.block !== im.key) continue;
+      number++;
+      if (t.src === im.name && (t.context || '') === im.context && !t.drawing)
+        lb.pins.append(pin(t.x, t.y, String(number), false));
+    }
+  }
+  function feedbackTools() {
+    const bar = el('div','feedbackTools');
+    lb.pins = el('div','pinlayer viewerPins');
+    lb.view.append(lb.pins);
+    lb.mark = btn('Mark a spot', '', () => {
+      lb.mark.setAttribute('aria-pressed', String(lb.mark.getAttribute('aria-pressed') !== 'true'));
+    });
+    lb.draw = btn('Draw', '', async () => {
+      const im = lb.list[lb.i];
+      if (!im.key || !lb.img.naturalWidth) return;
+      lbStop();
+      const drawing = await editImage(lb.img, true);
+      if (!drawing) return;
+      const first = ed.shapes[0].pts[0];
+      const target = pictureTarget(im, clamp01(first.x / ed.canvas.width), clamp01(first.y / ed.canvas.height));
+      closeLightbox();
+      openPop(im.key, target, drawing);
+    });
+    bar.append(lb.mark,lb.draw);
+    lb.box.append(bar);
+    lb.tools = bar;
+  }
   function closePop() {
+    if (S.pop?.drawingUrl) URL.revokeObjectURL(S.pop.drawingUrl);
     if (S.pop) S.pop.remove();
     S.pop = null; S.pendingPin = null;
     for (const k of Object.keys(reg.layers || {})) drawPins(k);
     layoutColumn();
   }
   // Popover with labels and a text field; saves one note for the given target.
-  function openPop(key, target) {
+  function openPop(key, target, drawing = null) {
     closePop();
     const box = reg.notes[key];
     if (!box) return;
@@ -245,6 +304,11 @@
     const pop = el('div', 'pop');
     pop.append(el('h3', null, target.kind === 'text' ? 'Note on the selection' : 'Note on a spot in the picture'));
     if (target.kind === 'text') pop.append(el('div', 'qq', '“' + (target.quote.length > 140 ? target.quote.slice(0, 140) + '…' : target.quote) + '”'));
+    if (target.context) pop.append(el('div','hint',target.context));
+    if (drawing) {
+      pop.drawingUrl = URL.createObjectURL(drawing);
+      pop.append(drawingPreview(pop.drawingUrl, target.context));
+    }
     const labs = el('div', 'labs');
     for (const k of Object.keys(LABELS)) {
       const b = btn(LABELS[k], null, () => {
@@ -258,14 +322,15 @@
     ta.setAttribute('aria-label', 'Note text');
     const err = el('p', 'errline'), acts = el('div', 'acts');
     const send = async ask => {
-      if (ask ? !ta.value.trim() : !ta.value.trim() && !label) {
+      if (ask ? !ta.value.trim() : !ta.value.trim() && !label && !drawing) {
         err.textContent = ask ? 'Write a question.' : 'Write a note or pick a label.'; return;
       }
       save.disabled = askBtn.disabled = true; err.textContent = '';
       try {
+        if (drawing && !target.drawing) target.drawing = (await uploadImage(drawing, 'drawing.png')).id;
         const note = await api('POST', '/notes', {target, label, text: ta.value.trim(), ask});
-        S.notes.push(note);
-        closePop();
+        if (!S.notes.some(n => n.id === note.id)) S.notes.push(note);
+        if (S.pop === pop) closePop();
         renderNotes(key);
         if (ask) openThread(note);
       } catch (e) { err.textContent = 'Not saved: ' + e.message + '. The text is kept; you can press again.'; }
@@ -276,7 +341,7 @@
     askBtn.title = 'Claude answers right here, in a mini-thread';
     const right = el('div', 'acts-r'); right.append(save, askBtn);
     acts.append(btn('cancel', 'linkbtn', closePop), right);
-    pop.append(labs, ta, err, acts);
+    pop.append(labs, ta, el('p','hint','Saved notes and drawings are immediately visible to your agent.'), err, acts);
     box.before(pop);
     pop._anchorKey = key;
     S.pop = pop;
@@ -384,6 +449,7 @@
     if (n.target.kind === 'text') body.append(el('div', 'qt', '“' + (n.target.quote.length > 140 ? n.target.quote.slice(0, 140) + '…' : n.target.quote) + '”'));
     body.append(el('div', 'msg user', ''));
     body.lastChild.append(el('b', null, 'You'), el('span', null, n.text || ''));
+    notePicture(body, n.target);
     fillThread(body, n);
     if (!S.ro) body.append(btn('Delete the note', 'linkbtn del', async e => {
       const b = e.currentTarget;
@@ -508,7 +574,7 @@
   // ---------- pictures with pins and lightbox ----------
   // A grid of pictures; in pin mode a click places a pin, otherwise it opens the lightbox.
   function shotsEl(images, key) {
-    const list = images.map(im => ({src: assetUrl(im.src), caption: im.caption || ''}));
+    const list = images.map(im => picture(key, im.src, im.caption || ''));
     const grid = el('div', 'shots' + (images.length === 1 || images.every(i => i.wide) ? ' wide' : ''));
     reg.shots[key] = grid;
     images.forEach((im, k) => {
@@ -543,7 +609,13 @@
       hint.textContent = S.pinMode[key] ? 'Click the spot in the picture.' : '';
     });
     b.setAttribute('aria-pressed', 'false');
-    bar.append(b, hint);
+    bar.append(b, btn('Draw', 'btn small plain', () => {
+      const first = reg.shots[key].querySelector('.zoombtn');
+      first.click();
+      if (lb.list.length === 1) lb.img.decode().then(() => {
+        if (!lb.box.hidden && lb.img.complete) lb.draw.click();
+      }).catch(() => {});
+    }), hint);
     return bar;
   }
 
@@ -590,6 +662,7 @@
     const [w, h] = lbSize();
     lb.img.style.width = (w * lb.scale) + 'px'; lb.img.style.height = (h * lb.scale) + 'px';
     lb.img.style.transform = 'translate(' + (lb.x + dx) + 'px,' + (lb.y + dy) + 'px)';
+Object.assign(lb.pins.style,{width:lb.img.style.width,height:lb.img.style.height,transform:lb.img.style.transform});
     lb.view.classList.toggle('zoomed', lbZoomed());
   }
   function lbPlace(x, y) {
@@ -622,10 +695,15 @@
     lbStop();
     lb.i = (i + lb.list.length) % lb.list.length;
     const im = lb.list[lb.i];
+    lb.tools.hidden = !im.key || S.ro;
+    lb.mark.setAttribute('aria-pressed','false');
+    lb.draw.disabled = lb.mark.disabled = true;
+    paintViewerPins();
     $('lbCap').textContent = (im.caption || '') + (lb.list.length > 1 ? ' · ' + (lb.i + 1) + ' of ' + lb.list.length : '');
     lb.img.alt = im.caption || '';
     lb.img.style.visibility = 'hidden';
     lb.img.onload = () => {
+      lb.draw.disabled = lb.mark.disabled = false;
       lb.img.style.width = lb.img.style.height = '';
       lb.fit = lbFitScale(); lb.scale = lb.fit; lbPlace(0, 0); lb.img.style.visibility = '';
     };
@@ -640,11 +718,13 @@
   }
   function closeLightbox() {
     if (lb.box.hidden) return;
+    lb.pins.replaceChildren();
     lbStop(); lb.box.hidden = true; lb.img.removeAttribute('src');
     layerClose(closeLightbox);
     if (lb.back && lb.back.focus) lb.back.focus({preventScroll: true});
   }
   function initLightbox() {
+    feedbackTools();
     $('lbClose').onclick = closeLightbox;
     $('lbIn').onclick = () => { lbStop(); lbZoom(lb.scale * 1.5); };
     $('lbOut').onclick = () => { lbStop(); lbZoom(lb.scale / 1.5); };
@@ -743,6 +823,13 @@
       const p = press; press = null;
       if (!p || moved || p.flying || e.detail === 0) return;  // a tap that stops a slide does only that
       if (p.t === lb.img) {
+        if (!lb.tools.hidden && lb.mark.getAttribute('aria-pressed') === 'true') {
+          const im = lb.list[lb.i], r = lb.img.getBoundingClientRect();
+          const target = pictureTarget(im, clamp01((p.x-r.left)/r.width), clamp01((p.y-r.top)/r.height));
+          closeLightbox();
+          openPop(im.key,target);
+          return;
+        }
         if (p.type !== 'mouse') {
           const t = lastTap; lastTap = {x: p.x, y: p.y, at: e.timeStamp};
           if (!t || e.timeStamp - t.at > 350 || Math.hypot(p.x - t.x, p.y - t.y) > 40) return;
@@ -758,7 +845,7 @@
       lb.fit = lbFitScale(); lb.scale = was ? Math.max(lb.scale, lb.fit) : lb.fit; lbPlace(lb.x, lb.y);
     });
     addEventListener('keydown', e => {
-      if (lb.box.hidden) return;
+      if (lb.box.hidden || !ed.box.hidden) return;
       if (e.key === 'Escape') closeLightbox();
       else if (e.key === 'ArrowLeft') lbShow(lb.i - 1);
       else if (e.key === 'ArrowRight') lbShow(lb.i + 1);
@@ -786,7 +873,12 @@
   }
   function edRedraw(withShapes = true, canvas = ed.canvas) {
     const g = canvas.getContext('2d'), lw = Math.max(4, Math.round(canvas.width / 180));
+    g.clearRect(0,0,canvas.width,canvas.height);
     g.drawImage(ed.base, 0, 0, canvas.width, canvas.height);
+    if (canvas === ed.canvas) {
+      $('edDone').disabled = !!ed.feedback && !ed.shapes.length;
+      $('edUndo').disabled = !ed.shapes.length;
+    }
     if (!withShapes) return;
     for (const s of ed.shapes.concat(ed.cur ? [ed.cur] : [])) drawShape(g, s, lw);
   }
@@ -795,11 +887,15 @@
     return {x: (e.clientX - r.left) * ed.canvas.width / r.width, y: (e.clientY - r.top) * ed.canvas.height / r.height};
   }
   function edFinish(plain) {
+    if (ed.saving) return;
+    ed.saving = true;
+    const finish = ed.done;
     const c = document.createElement('canvas');
     c.width = ed.canvas.width; c.height = ed.canvas.height;
     edRedraw(!plain, c);
     fitBlob(c).then(blob => {
-      if (!blob) return;
+      ed.saving = false;
+      if (!blob || ed.done !== finish) return;
       edHide(); const done = ed.done; ed.done = null; if (done) done(blob);
     });
   }
@@ -837,26 +933,35 @@
   function initEditor() {
     const cv = ed.canvas;
     cv.addEventListener('pointerdown', e => {
-      if (!e.isPrimary) return;
+      if (!e.isPrimary || ed.cur || e.button !== 0) return;
+      ed.pointer = e.pointerId;
       try { cv.setPointerCapture(e.pointerId); } catch (err) { /* synthetic pointers in tests */ }
       const p = edPoint(e);
       ed.cur = {tool: ed.tool, pts: [p, p]};
       edRedraw();
     });
     cv.addEventListener('pointermove', e => {
-      if (!ed.cur) return;
+      if (!ed.cur || e.pointerId !== ed.pointer) return;
       const p = edPoint(e);
       if (ed.cur.tool === 'pen') ed.cur.pts.push(p); else ed.cur.pts[1] = p;
       edRedraw();
     });
-    const end = () => { if (ed.cur) { ed.shapes.push(ed.cur); ed.cur = null; edRedraw(); } };
+    const end = e => {
+      if (!ed.cur || e.pointerId !== ed.pointer) return;
+      if (e.type === 'pointerup') {
+        if (ed.cur.tool === 'pen') ed.cur.pts.push(edPoint(e));
+        else ed.cur.pts[1] = edPoint(e);
+        ed.shapes.push(ed.cur);
+      }
+      ed.cur = null; edRedraw();
+    };
     cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
     ed.box.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => {
       ed.tool = b.dataset.tool;
       ed.box.querySelectorAll('[data-tool]').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
     });
     $('edUndo').onclick = () => { ed.shapes.pop(); edRedraw(); };
-    $('edCancel').onclick = edDrop;
+    $('edCancel').onclick = edBack;
     $('edLeave').onclick = edDrop;
     $('edStay').onclick = () => { $('edAsk').hidden = true; };
     $('edPlain').onclick = () => edFinish(true);
@@ -864,20 +969,29 @@
     addEventListener('keydown', e => { if (!ed.box.hidden && e.key === 'Escape') $('edCancel').click(); });
   }
   // Open the editor for an image file; resolves with a PNG blob or null when cancelled.
+  function editImage(img, feedback) {
+    return new Promise(resolve => {
+      ed.saving = false;
+      ed.feedback = feedback;
+      $('edPlain').hidden = feedback;
+      ed.box.querySelector(feedback ? '[data-tool=pen]' : '[data-tool=arrow]').click();
+      const k = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+      ed.canvas.width = Math.max(1, Math.round(img.naturalWidth * k));
+      ed.canvas.height = Math.max(1, Math.round(img.naturalHeight * k));
+      ed.base = img; ed.shapes = []; ed.cur = null; ed.done = resolve;
+      $('edErr').textContent = '';
+      ed.box.hidden = false;
+      layerOpen(edBack);
+      edRedraw();
+    });
+  }
   function openEditor(file) {
     return new Promise(resolve => {
       const url = URL.createObjectURL(file), img = new Image();
       img.onerror = () => { URL.revokeObjectURL(url); toast('Could not open the picture.'); resolve(null); };
       img.onload = () => {
         URL.revokeObjectURL(url);
-        const k = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-        ed.canvas.width = Math.max(1, Math.round(img.naturalWidth * k));
-        ed.canvas.height = Math.max(1, Math.round(img.naturalHeight * k));
-        ed.base = img; ed.shapes = []; ed.cur = null; ed.done = resolve;
-        $('edErr').textContent = '';
-        ed.box.hidden = false;
-        layerOpen(edBack);
-        edRedraw();
+        resolve(editImage(img, false));
       };
       img.src = url;
     });
@@ -1173,9 +1287,10 @@
     if (o.audio || o.video) wrap.append(mediaEl(o.video ? 'video' : 'audio', o.video || o.audio, o.label));
     if (q.rate) wrap.append(rateEl(q, o.label));
     if (o.image) {
-      const z = btn('⤢', 'zoombtn optzoom', () => openLightbox([{src: assetUrl(o.image), caption: o.label}], 0));
+      const z = btn('⤢', 'zoombtn optzoom', () => openLightbox([picture('q:'+q.id, o.image, o.label, o.label)], 0));
       z.setAttribute('aria-label', 'Open the option picture enlarged');
       wrap.append(z);
+      if (!S.ro) wrap.append(btn('Comment or draw', 'linkbtn feedbackLink', () => z.click()));
     }
     return wrap;
   }
@@ -1276,7 +1391,7 @@
       pv = el('figure', 'numprev');
       const img = el('img'), cap = el('figcaption');
       img.alt = ''; pv.append(el('div', 'lbl', 'How it will look'), img, cap);
-      img.onclick = () => openLightbox([{src: img.src, caption: cap.textContent}], 0);
+      img.onclick = () => openLightbox([picture('q:'+q.id,img.dataset.name,cap.textContent,cap.textContent)], 0);
       box.append(pv);
     }
     card.append(box);
@@ -1300,7 +1415,7 @@
         const at = has ? v : Number(range.value);
         const best = previews.reduce((a, b) => Math.abs(b.value - at) < Math.abs(a.value - at) ? b : a);
         const img = pv.querySelector('img');
-        img.src = assetUrl(best.image); img.alt = 'Preview: ' + numText(q, best.value);
+        img.dataset.name = best.image; img.src = assetUrl(best.image); img.alt = 'Preview: ' + numText(q, best.value);
         pv.querySelector('figcaption').textContent = (best.label || numText(q, best.value)) + (best.value !== at ? ' (nearest preview)' : '');
       }
     }
@@ -1455,6 +1570,8 @@
     reset.disabled = S.ro;
     foot.append(info, reset);
     card.append(stage, foot);
+    if (!S.ro) card.append(btn('Annotate background', 'linkbtn feedbackLink', () =>
+      openLightbox([picture('q:'+q.id,lay.image,q.title,q.title)],0)));
     const pos = () => Object.assign({}, start, (S.answers[q.id] || {}).positions);
     let live = null;
     function move(id, x, y, save) {
