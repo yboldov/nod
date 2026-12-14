@@ -827,7 +827,7 @@ class Store:
             raise HttpError(400, "Bad label")
         if not isinstance(text, str) or len(text) > 5000:
             raise HttpError(400, "Bad note text")
-        if label is None and not text.strip():
+        if label is None and not text.strip() and not target.get("drawing"):
             raise HttpError(400, "Empty note")
         ask = body.get("ask", False)
         if ask is not False and ask is not True:
@@ -840,6 +840,13 @@ class Store:
             self._writable(meta)
             d = self.pdir(pid)
             notes = read_json(d / "notes.json", [])
+            drawing = target.get("drawing")
+            if drawing:
+                if not (d / "uploads" / drawing).is_file():
+                    raise HttpError(400, "Drawing not found")
+                if (any(n["target"].get("drawing") == drawing for n in notes)
+                        or any(drawing in a.get("images", []) for a in read_json(d / "answers.json", {}).values())):
+                    raise HttpError(400, "Upload a separate copy for the note")
             note = {"id": secrets.token_hex(6), "target": target, "label": label, "text": text, "at": now_iso()}
             if ask:  # the note text is the first message of its mini-thread (`first`: shown once, as the note text)
                 meta["asks"] = meta.get("asks", 0) + 1
@@ -899,6 +906,13 @@ class Store:
             return {"kind": "text", "block": s("block", 200, True), "quote": s("quote", 2000),
                     "prefix": s("prefix", 500), "suffix": s("suffix", 500)}
         xy = {}
+        if "context" in t:
+            xy["context"] = s("context", 1200, True)
+        if "drawing" in t:
+            uid = s("drawing", 32, True)
+            if not UID_RE.fullmatch(uid):
+                raise HttpError(400, "Invalid drawing")
+            xy["drawing"] = uid
         for k in ("x", "y"):
             v = t.get(k)
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
@@ -917,6 +931,15 @@ class Store:
             if len(rest) == len(notes):
                 raise HttpError(404, "Note not found")
             write_json(d / "notes.json", rest)
+            drawing = next(n["target"].get("drawing") for n in notes if n["id"] == nid)
+            if drawing:
+                # A note owns its copy. Keep any attachments referenced by answers or history.
+                refs = [d / "answers.json", *(d / "versions").glob("*.answers.json")]
+                in_use = any(drawing in a.get("images", []) for f in refs for a in read_json(f, {}).values())
+                submitted = read_json(d / "submitted.json", {}).get("answers", {})
+                if not in_use and not any(drawing in a.get("images", []) for a in submitted.values()):
+                    (d / "uploads" / drawing).unlink(missing_ok=True)
+                    (d / "uploads" / (drawing + ".json")).unlink(missing_ok=True)
             meta["rev"] = meta.get("rev", 0) + 1
             self._touch(pid, meta)
         return {"ok": True}
@@ -954,6 +977,8 @@ class Store:
         with page.cond:
             meta = self._meta(pid)
             self._writable(meta)
+            if any(uid == n["target"].get("drawing") for n in read_json(self.pdir(pid) / "notes.json", [])):
+                raise HttpError(409, "Drawing belongs to a note")
             if not UID_RE.fullmatch(uid) or not (self.pdir(pid) / "uploads" / uid).is_file():
                 raise HttpError(404, "File not found")
             d = self.pdir(pid)

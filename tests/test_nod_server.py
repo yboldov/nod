@@ -521,6 +521,26 @@ class Uploads(Base):
     def up(self, pid, ctype, raw, name="shot.png"):
         return self.br("POST", f"/api/pages/{pid}/uploads", raw=raw, headers={"Content-Type": ctype, "X-Name": name})
 
+    def test_note_drawing_is_a_separate_page_local_copy(self):
+        pid = self.publish()["id"]
+        uid = self.up(pid, "image/png", PNG)[1]["id"]
+        url = f"/api/pages/{pid}/notes"
+        target = {"kind": "image", "block": "q:q1", "src": "x.png", "x": .2, "y": .4, "context": "A"}
+        for bad in ("../answers.json", "f"*32, self.up(self.publish()["id"], "image/png", PNG)[1]["id"]):
+            self.assertEqual(self.br("POST", url, {"target": dict(target, drawing=bad)})[0], 400)
+        draft = self.up(pid, "image/png", PNG)[1]["id"]
+        self.assertEqual(self.br("PUT", f"/api/pages/{pid}/answers/q1", {"images":[draft]})[0], 200)
+        self.assertEqual(self.br("POST", url, {"target": dict(target, drawing=draft)})[0], 400)
+        target["drawing"] = uid
+        code, note = self.br("POST", url, {"target": target})
+        self.assertEqual(code, 200, note)
+        self.assertEqual(note["target"], target)
+        self.assertEqual(self.br("POST", url, {"target": target})[0], 400)
+        self.assertEqual(self.br("DELETE", f"/api/pages/{pid}/uploads/{uid}")[0], 409)
+        self.assertEqual(self.agent("GET", f"/pages/{pid}/uploads/{uid}"), (200, PNG))
+        self.assertEqual(self.br("DELETE", url + "/" + note["id"])[0], 200)
+        self.assertEqual(self.agent("GET", f"/pages/{pid}/uploads/{uid}")[0], 404)
+
     def test_upload_flow(self):
         pid = self.publish()["id"]
         for ctype, raw in (("image/png", PNG), ("image/jpeg", JPG), ("image/webp", WEBP), ("image/gif", GIF)):
