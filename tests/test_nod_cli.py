@@ -312,7 +312,7 @@ class NodTest(unittest.TestCase):
         (self.dir / ".nod-id").write_text("demo-ab12")
         code, out, _ = self.run_nod("answers", str(path))
         self.assertEqual(code, 0)
-        for text in ("[where] 1. Where?", "Choice: A: on the right", "Accept all recommendations", "Comment: line 1",
+        for text in ("[where] 1. Where?", "Choice: A: on the right", "accepted with the recommendations button", "Comment: line 1",
                      "Screenshots: 1", "\"gets lost\" [unclear]: what is this?", "picture a.png, position (50%, 25%) [remove]",
                      "General comment:", "fine overall", "Answered 1 of 2", "answered 1 of 2 (version 2)"):
             self.assertIn(text, out)
@@ -333,6 +333,23 @@ class NodTest(unittest.TestCase):
         self.assertIn("DONE", out)
         self.assertIn("Choice: A: on the right", out)
         self.assertIn("since=1&", [r for r in Fake.state["requests"] if "/wait" in r[1]][0][1])
+
+    def test_wait_is_not_restarted_once_everything_is_answered(self):
+        for submitted in ({}, {"submitted": True}):
+            Fake.state["answers"] = dict(ANSWERS, answered=2, **submitted)
+            for args in (("wait", "demo-ab12"), ("reply", "demo-ab12", "0123456789ab", "ok")):
+                code, out, _ = self.run_nod(*args)
+                self.assertEqual(code, 0)
+                self.assertIn("do not run wait on this page again", out)
+                self.assertNotIn("wait demo-ab12", out)
+
+    def test_wait_is_restarted_while_answers_are_missing(self):
+        code, out, _ = self.run_nod("wait", "demo-ab12")  # 1 of 2 answered
+        self.assertEqual(code, 0)
+        self.assertIn("wait demo-ab12", out)
+        # all filled in, but "Done" not pressed on this version
+        for state in ({"submitted": False}, {"done": []}, {"done": [{"again": "where", "version": 2}]}):
+            self.assertFalse(nod.all_answered(dict(ANSWERS, answered=2, **state)))
 
     def test_wait_retries_network_errors(self):
         Fake.state["fail_first"] = True
@@ -496,6 +513,59 @@ class NodTest(unittest.TestCase):
         self.assertIn("Claude: It is so", out)
         self.assertIn("UNANSWERED QUESTION", out)
         self.assertEqual(out.count("what is this?"), 1)  # the note text once: the first message is not repeated
+
+    # page chat
+    CHAT = [{"id": "a", "who": "user", "text": "how much apart?", "ask": 1,
+             "target": {"kind": "text", "block": "q:where", "quote": "gets lost"}},
+            {"id": "b", "who": "claude", "text": "435"}, {"id": "c", "who": "user", "text": "add 249", "ask": 2}]
+
+    def test_wait_prints_chat_message(self):
+        Fake.state["wait_asks"] = [{"seq": 2, "first": 2, "chat": True, "note_id": "0" * 12, "thread": self.CHAT}]
+        Fake.state["answers"] = dict(ANSWERS, asks=2, asks_read=1)
+        code, out, _ = self.run_nod("wait", "demo-ab12")
+        self.assertEqual(code, 4)
+        self.assertIn("CHAT MESSAGE", out)
+        self.assertIn("User [about: \"gets lost\"]: how much apart?\n", out)
+        self.assertIn("User: add 249  <- new", out)
+        self.assertIn('reply demo-ab12 chat "answer text"', out)
+        self.assertIn("--chat", out)
+
+    def test_wait_saves_pictures_of_new_messages(self):
+        thread = [dict(self.CHAT[0], images=["a" * 32]), self.CHAT[1], dict(self.CHAT[2], text="", images=["b" * 32, "c" * 32])]
+        Fake.state["wait_asks"] = [{"seq": 2, "first": 2, "chat": True, "note_id": "0" * 12, "thread": thread}]
+        Fake.state["answers"] = dict(ANSWERS, asks=2, asks_read=1, chat=thread)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tempfile, "tempdir", tmp):
+            code, out, _ = self.run_nod("wait", "demo-ab12")
+            paths = [line.split("file: ")[1] for line in out.splitlines() if "file: " in line]
+            self.assertEqual((code, len(paths)), (4, 2), out)
+            self.assertTrue(all(pathlib.Path(p).read_bytes() == PNG for p in paths))
+            self.assertIn("User [pictures: 2]: ", out)
+            out = self.run_nod("answers", "demo-ab12", "--save-images", tmp)[1]
+            self.assertIn("chat-a-1.png", out)
+            self.assertIn("chat-c-2.png", out)
+            with mock.patch.object(nod, "save_images", side_effect=nod.NodError("failure")):
+                code, out, _ = self.run_nod("wait", "demo-ab12")
+            self.assertEqual(code, 4)
+            self.assertIn("The pictures did not download (failure)", out)
+
+    def test_reply_to_chat(self):
+        self.assertEqual(self.run_nod("reply", "demo-ab12", "chat", "ok")[0], 0)
+        self.assertEqual(Fake.state["message"], ("/api/agent/pages/demo-ab12/notes/000000000000/messages", {"text": "ok"}))
+
+    def test_answers_show_chat_and_flag_pending(self):
+        Fake.state["answers"] = dict(ANSWERS, chat=self.CHAT)
+        out = self.run_nod("answers", "demo-ab12")[1]
+        self.assertIn("Chat on the page", out)
+        self.assertIn("UNANSWERED MESSAGE", out)
+        Fake.state["answers"] = dict(ANSWERS, chat=self.CHAT[:2])
+        self.assertNotIn("UNANSWERED", self.run_nod("answers", "demo-ab12")[1])
+
+    def test_publish_chat_needs_an_existing_page(self):
+        self.assertEqual(self.run_nod("publish", str(self.data()), "--chat", "x")[0], 2)
+        code, out, _ = self.run_nod("publish", str(self.data()), "--id", "demo-ab12", "--chat", "New option")
+        self.assertEqual(code, 0)
+        self.assertIn("do not send the link", out)
+        self.assertIn("wait demo-ab12", out)
 
     def test_answers_reads_without_peek(self):
         self.run_nod("answers", "demo-ab12")

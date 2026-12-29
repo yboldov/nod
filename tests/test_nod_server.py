@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,13 +45,15 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         tmp = Path(self.tmp.name)
         (tmp / "key").write_text(KEY + "\n")
+        (tmp / "helper").write_text("helper-key\n")
         web = tmp / "web"
         web.mkdir()
         (web / "page.html").write_text("<html>page</html>")
         (web / "app.js").write_text("//js")
         self.store = nod.Store(tmp / "data", "https://nod.example")
         self.srv = nod.NodServer(("127.0.0.1", 0), self.store, users={"owner"}, origin=ORIGIN,
-                                 key_file=str(tmp / "key"), trust_proxy=True, dev=self.dev, web_dir=web, log=False)
+                                 key_file=str(tmp / "key"), limited_keys={"helper": str(tmp / "helper"), "off": str(tmp / "none")},
+                                 trust_proxy=True, dev=self.dev, web_dir=web, log=False)
         self.port = self.srv.server_address[1]
         self.thread = threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         self.thread.start()
@@ -522,6 +525,7 @@ class Uploads(Base):
         return self.br("POST", f"/api/pages/{pid}/uploads", raw=raw, headers={"Content-Type": ctype, "X-Name": name})
 
     def test_note_drawing_is_a_separate_page_local_copy(self):
+        self.store.pilot = True
         pid = self.publish()["id"]
         uid = self.up(pid, "image/png", PNG)[1]["id"]
         url = f"/api/pages/{pid}/notes"
@@ -538,6 +542,7 @@ class Uploads(Base):
         self.assertEqual(self.br("POST", url, {"target": target})[0], 400)
         self.assertEqual(self.br("DELETE", f"/api/pages/{pid}/uploads/{uid}")[0], 409)
         self.assertEqual(self.agent("GET", f"/pages/{pid}/uploads/{uid}"), (200, PNG))
+        self.assertEqual(self.agent("GET", f"/pages/{pid}/uploads/{draft}")[0], 404)
         self.assertEqual(self.br("DELETE", url + "/" + note["id"])[0], 200)
         self.assertEqual(self.agent("GET", f"/pages/{pid}/uploads/{uid}")[0], 404)
 
@@ -936,6 +941,259 @@ class Review(Base):
         self.assertIsNot(third, second)
         self.assertIs(self.store.page(pid), third)
         self.assertEqual(self.store._meta(pid)["version"], 1)
+
+
+class PersonalPilot(Base):
+    def setUp(self):
+        super().setUp()
+        self.srv.web_dir = ROOT / "service" / "nod" / "web"
+        self.store.pilot = True
+
+    def test_proxy_editor_and_classic_compatibility(self):
+        self.assertEqual(self.j("PUT","/api/editor",{"enabled":False})[0],403)
+        self.assertEqual(self.br("PUT","/api/editor",{"enabled":False},headers={"Origin":"https://example.test"})[0],403)
+        self.assertEqual(self.j("GET","/decisions/app.js")[0],403)
+        self.assertEqual(self.br("GET","/decisions/server.py")[0],404)
+        self.assertEqual(self.agent("GET","/preferences?project=Test")[1]["mode"],"balanced")
+        self.assertIn(b"/decisions/", self.br("GET","/")[1])
+        self.assertEqual(self.br("PUT","/api/editor",{"enabled":False})[0],200)
+        pid = self.publish()["id"]
+        self.assertIn(b"/static/",self.br("GET","/p/"+pid)[1])
+        self.br("PUT",f"/api/pages/{pid}/answers/q1",{"choice":"A"})
+        self.br("POST",f"/api/pages/{pid}/done")
+        self.br("PUT","/api/editor",{"enabled":True})
+        self.assertIn(b"/static/",self.br("GET","/p/"+pid)[1])
+        self.assertEqual(self.agent("GET",f"/pages/{pid}/answers")[1]["answers"]["q1"]["choice"],"A")
+        self.assertIn(b"/decisions/",self.br("GET","/p/"+self.publish()["id"])[1])
+
+    def test_image_changes_only_invalidate_real_references(self):
+        data = sample()
+        data["questions"][0]["options"][0]["image"] = "mock.png"
+        data["questions"][1]["context"] = "mock.png"
+        pid = self.publish(data, {"mock.png": b64(PNG)})["id"]
+        for qid in ("q1","q2"):
+            self.store.put_answer(pid,qid,{"choice":"A"})
+        self.publish(data, {"mock.png": b64(PNG+b"changed")},id=pid)
+        self.assertEqual(list(self.store.state(pid,None)["answers"]),["q2"])
+
+    def test_pilot_republish_old_draft_conflict_and_rollback(self):
+        data = sample(project="Test")
+        q = data["questions"][0]
+        q.update(risk="routine")
+        for option in q["options"]:
+            option["reversible"] = True
+        pid = self.publish(data)["id"]
+        base = f"/api/pages/{pid}"
+        for qid, value in (("q1","A"),("q2","Other")):
+            self.assertEqual(self.br("PUT",base+"/answers/"+qid,{"choice":value,"revision":0,"version":1})[0],200)
+        self.assertEqual(self.agent("GET",f"/pages/{pid}/answers")[1]["answers"],{})
+        self.assertEqual(self.br("POST",base+"/done",{"suggest_memory":True})[0],200)
+        self.assertEqual(self.agent("GET",f"/pages/{pid}/answers")[1]["answers"]["q1"]["choice"],"A")
+        row, = self.br("GET","/api/memory")[1]["items"]
+        self.br("POST","/api/memory",dict(row,action="approve"))
+        self.assertEqual(self.publish(data,screen=True)["omitted"][0]["id"],"q1")
+        q["title"] = "What changed?"
+        self.publish(data,id=pid)
+        self.assertEqual(self.br("PUT",base+"/answers/q1",{"choice":"B","version":1})[0],409)
+        self.assertEqual(self.br("GET",base+"/state?v=1")[1]["answers"]["q1"]["choice"],"A")
+        self.assertEqual(list(self.br("GET",base+"/state")[1]["answers"]),["q2"])
+        self.assertFalse(self.agent("GET",f"/pages/{pid}/answers")[1]["submitted"])
+        self.br("PUT","/api/editor",{"enabled":False})
+        self.assertIn(b"/decisions/",self.br("GET","/p/"+pid)[1])
+        self.assertNotIn("omitted",self.publish(data,screen=True))
+
+
+class LimitedKey(Base):
+    """An agent with a limited key sees and changes only the pages it published."""
+
+    def helper(self, method, path, body=None):
+        return self.j(method, "/api/agent" + path, body, {"Authorization": "Bearer helper-key"})
+
+    def setUp(self):
+        super().setUp()
+        self.foreign = self.publish()["id"]
+        st, res = self.helper("POST", "/pages", {"data": sample()})
+        self.assertEqual(st, 200)
+        self.own = res["id"]
+
+    def test_lists_only_its_own(self):
+        self.assertEqual([p["id"] for p in self.helper("GET", "/pages?status=all")[1]["pages"]], [self.own])
+        self.assertEqual({p["id"] for p in self.agent("GET", "/pages?status=all")[1]["pages"]}, {self.own, self.foreign})
+
+    def test_foreign_page_looks_missing(self):
+        calls = [("GET", "/pages/%s/answers", None), ("GET", "/pages/%s/answers?peek=1&claim=1&reader=helper", None),
+                 ("GET", "/pages/%s/uploads/x.png", None), ("GET", "/pages/%s/wait?since=0&timeout=1", None),
+                 ("POST", "/pages/%s/notes/n1/messages", {"text": "x"}), ("POST", "/pages/%s/archive", None),
+                 ("POST", "/pages/%s/reopen", None), ("DELETE", "/pages/%s", None)]
+        # every agent route with a page id is on the list above
+        self.assertEqual(len({(m, h) for m, rx, h in nod.ROUTES_AGENT if "pid" in rx.groupindex}), 7)
+        for method, path, body in calls:
+            foreign = self.helper(method, path % self.foreign, body)
+            self.assertEqual(foreign[0], 404, path)
+            self.assertEqual(foreign[1], self.helper(method, path % "no-such-page", body)[1], path)
+        self.assertEqual(self.agent("GET", "/pages/%s/answers" % self.foreign)[0], 200)
+
+    def test_cannot_take_over_an_id(self):
+        for pid in (self.foreign, "new-page"):
+            self.assertEqual(self.helper("POST", "/pages", {"id": pid, "data": sample()})[0], 404)
+        self.assertFalse(self.store.exists("new-page"))
+        self.assertEqual(self.agent("POST", "/pages", {"id": "new-page", "data": sample()})[0], 200)
+        self.assertEqual(self.helper("GET", "/pages/new-page/answers")[0], 404)
+
+    def test_own_page_works(self):
+        st, res = self.helper("POST", "/pages", {"id": self.own, "data": sample()})
+        self.assertEqual((st, res["version"]), (200, 2))
+        self.assertEqual(self.helper("GET", "/pages/%s/answers" % self.own)[0], 200)
+        self.assertEqual(self.agent("POST", "/pages", {"id": self.own, "data": sample()})[0], 200)  # the main key may, it stays the helper's
+        self.assertEqual(self.helper("POST", "/pages/%s/archive" % self.own)[0], 200)
+        self.assertEqual(self.helper("DELETE", "/pages/%s" % self.own)[0], 200)
+
+    def test_no_memory_of_other_projects(self):
+        self.store.pilot = True
+        self.store.preferences("Secret", {"preferences": "private"})
+        nod.write_json(self.store.root / "memory.json", [{"id": "1", "revision": 1, "key": "k", "project": "Secret",
+                                                          "status": "active", "match": True, "text": "decision"}])
+        q = "/preferences?project=Secret"
+        self.assertIn("decision", json.dumps(self.agent("GET", q)[1], ensure_ascii=False))
+        mine = json.dumps(self.helper("GET", q)[1], ensure_ascii=False)
+        self.assertNotIn("decision", mine)
+        self.assertNotIn("private", mine)
+
+    def test_keys(self):
+        for key in ("", "off", "helper-key2"):
+            self.assertEqual(self.j("GET", "/api/agent/pages", None, {"Authorization": "Bearer " + key})[0], 401)
+        self.assertEqual(self.req("GET", "/api/pages", headers={"Authorization": "Bearer helper-key"})[0], 403)
+
+    def test_config(self):
+        self.assertEqual(nod.parse_limited_keys(" helper=/a , b=/c"), {"helper": "/a", "b": "/c"})
+        self.assertEqual(nod.parse_limited_keys(""), {})
+        for bad in ("helper", "helper=", "A=/x", "a=/x,a=/y"):
+            with self.assertRaises(SystemExit):
+                nod.parse_limited_keys(bad)
+
+
+class Chat(Base):
+    def setUp(self):
+        super().setUp()
+        self.store.pilot = True  # the chat belongs to the current page editor
+        self.pid = self.publish()["id"]
+
+    def say(self, text="hello", **kw):
+        st, m = self.br("POST", f"/api/pages/{self.pid}/chat", {"text": text, **kw})
+        self.assertEqual(st, 200, m)
+        return m
+
+    def reply(self, text="reply"):
+        return self.agent("POST", f"/pages/{self.pid}/notes/{nod.CHAT_ID}/messages", {"text": text})
+
+    def state(self):
+        return self.br("GET", f"/api/pages/{self.pid}/state")[1]
+
+    def test_classic_page_refuses_chat(self):
+        self.store.pilot = False
+        pid = self.publish(sample(title="Classic"))["id"]
+        self.assertEqual(self.agent("POST", "/pages", {"id": pid, "data": sample(), "chat": "changed"})[0], 409)
+        self.assertEqual(self.store._meta(pid)["version"], 1)
+        self.assertEqual(self.agent("POST", f"/pages/{pid}/notes/{nod.CHAT_ID}/messages", {"text": "x"})[0], 409)
+        self.assertEqual(self.agent("POST", "/pages", {"id": pid, "data": sample()})[0], 200)
+
+    def test_messages_wake_wait_and_are_claimed_together(self):
+        self.say("one", target=T_TEXT, label="unclear")
+        self.say("two")
+        r = self.agent("GET", f"/pages/{self.pid}/wait?since=0&asks=0&timeout=1")[1]
+        self.assertEqual([(a["first"], a["seq"], a["note_id"]) for a in r["asks"]], [(1, 2, nod.CHAT_ID)])
+        self.assertEqual([m["text"] for m in r["asks"][0]["thread"]], ["one", "two"])
+        self.assertEqual(r["asks"][0]["thread"][0]["target"]["quote"], T_TEXT["quote"])
+        self.assertTrue(all(m["claimed_at"] for m in self.state()["chat"]))
+        self.assertEqual(self.agent("GET", f"/pages/{self.pid}/wait?since=0&asks=2&timeout=0")[0], 204)
+
+    def test_message_during_an_answer_is_not_lost(self):
+        self.say("one")
+        self.agent("GET", f"/pages/{self.pid}/wait?since=0&asks=0&timeout=0")
+        self.say("two")
+        self.assertEqual(self.reply()[0], 200)
+        after = self.agent("GET", f"/pages/{self.pid}/answers?peek=1")[1]["asks_read"]
+        r = self.agent("GET", f"/pages/{self.pid}/wait?since=0&asks={after}&timeout=0")[1]
+        self.assertEqual((r["asks"][0]["first"], [m["text"] for m in r["asks"][0]["thread"]]), (2, ["one", "two", "reply"]))
+
+    def test_context_is_short_but_has_every_new_message(self):
+        for i in range(nod.CHAT_CONTEXT + 5):
+            self.say(str(i))
+        thread = self.agent("GET", f"/pages/{self.pid}/wait?since=0&asks=0&timeout=0")[1]["asks"][0]["thread"]
+        self.assertEqual(len(thread), nod.CHAT_CONTEXT + 5)
+        self.reply()
+        self.say("new")
+        thread = self.agent("GET", f"/pages/{self.pid}/wait?since=0&asks={nod.CHAT_CONTEXT + 5}&timeout=0")[1]["asks"][0]["thread"]
+        self.assertEqual((len(thread), thread[-1]["text"]), (nod.CHAT_CONTEXT, "new"))
+
+    def test_events_bring_the_reply_and_the_version(self):
+        self.say()
+        rev = self.state()["meta"]["rev"]
+        self.reply("here")
+        ev = self.br("GET", f"/api/pages/{self.pid}/events?since={rev}&timeout=1")[1]
+        self.assertEqual((ev["chat"][-1]["who"], ev["chat"][-1]["text"], ev["version"]), ("claude", "here", 1))
+        self.assertNotIn("ask", ev["chat"][-1])
+
+    def test_change_from_chat_keeps_other_answers(self):
+        data = sample()
+        first, second = [q["id"] for q in data["questions"]][:2]
+        for q in (first, second):
+            self.assertEqual(self.br("PUT", f"/api/pages/{self.pid}/answers/{q}", {"note": "my answer"})[0], 200)
+        rev = self.state()["meta"].get("rev", 0)
+        data["questions"][1]["title"] += " (new)"
+        self.publish(data, id=self.pid, chat="Question 2: new title")
+        st = self.state()
+        self.assertEqual(st["chat"][-1]["change"], {"version": 2, "questions": [second]})
+        self.assertGreater(st["meta"]["rev"], rev)
+        self.assertEqual(list(st["answers"]), [first])
+        self.assertEqual(self.agent("POST", "/pages", {"id": self.pid, "data": data, "images": {}, "chat": " "})[0], 400)
+
+    def test_bad_messages_and_archive(self):
+        url = f"/api/pages/{self.pid}/chat"
+        for body in ({}, {"text": " "}, {"text": 5}, {"text": "x" * 5001}, {"text": "x", "target": {"kind": "?"}},
+                     {"text": "x", "label": "?"}, []):
+            self.assertEqual(self.br("POST", url, body)[0], 400, body)
+        self.assertEqual(self.br("POST", url, {"text": "x"}, headers={"Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.agent("GET", f"/pages/{self.pid}/answers")[1]["chat"], [])
+        self.agent("POST", f"/pages/{self.pid}/archive")
+        self.assertEqual(self.br("POST", url, {"text": "x"})[0], 409)
+        self.assertEqual(self.reply()[0], 409)
+
+    def test_limited_key_cannot_write_to_a_foreign_chat(self):
+        st = self.j("POST", f"/api/agent/pages/{self.pid}/notes/{nod.CHAT_ID}/messages", {"text": "x"},
+                    {"Authorization": "Bearer helper-key"})[0]
+        self.assertEqual(st, 404)
+
+    def test_limit(self):
+        with unittest.mock.patch.object(nod, "CHAT_MAX", 2):
+            self.say(), self.say()
+            self.assertEqual(self.br("POST", f"/api/pages/{self.pid}/chat", {"text": "x"})[0], 409)
+
+    def test_drawing_belongs_to_the_message(self):
+        up = f"/api/pages/{self.pid}/uploads"
+        uid = self.br("POST", up, raw=PNG, headers={"Content-Type": "image/png"})[1]["id"]
+        target = {**T_IMG, "drawing": uid}
+        self.assertEqual(self.br("POST", f"/api/pages/{self.pid}/chat", {"text": "x", "target": {**T_IMG, "drawing": "0" * 32}})[0], 400)
+        self.say(target=target)
+        self.assertEqual(self.br("POST", f"/api/pages/{self.pid}/chat", {"text": "x", "target": target})[0], 400)
+        self.assertEqual(self.br("DELETE", f"{up}/{uid}")[0], 409)
+        self.assertEqual(self.agent("GET", f"/pages/{self.pid}/uploads/{uid}")[0], 200)
+
+    def test_pictures_belong_to_the_message(self):
+        up, url = f"/api/pages/{self.pid}/uploads", f"/api/pages/{self.pid}/chat"
+        a, b, c = (self.br("POST", up, raw=PNG, headers={"Content-Type": "image/png"})[1]["id"] for _ in range(3))
+        for images in ("x", [5], ["0" * 32], ["../" + a], [a, a], [a] * 6, None):
+            self.assertEqual(self.br("POST", url, {"text": "x", "images": images})[0], 400, images)
+        self.assertEqual(self.br("POST", url, {"images": []})[0], 400)
+        self.assertEqual(self.br("POST", url, {"text": "x", "images": [a], "target": {**T_IMG, "drawing": a}})[0], 400)
+        self.assertEqual(self.agent("GET", f"/pages/{self.pid}/uploads/{a}")[0], 404)  # not sent yet
+        self.assertEqual(self.say("", images=[a, b])["images"], [a, b])
+        self.assertEqual(self.br("POST", url, {"text": "x", "images": [a]})[0], 400)
+        self.assertEqual(self.br("DELETE", f"{up}/{b}")[0], 409)
+        self.assertEqual(self.br("DELETE", f"{up}/{c}")[0], 200)
+        self.assertEqual(self.agent("GET", f"/pages/{self.pid}/uploads/{b}")[0], 200)
+        thread = self.agent("GET", f"/pages/{self.pid}/wait?since=0&asks=0&timeout=0")[1]["asks"][0]["thread"]
+        self.assertEqual((thread[0]["text"], thread[0]["images"]), ("", [a, b]))
 
 
 if __name__ == "__main__":

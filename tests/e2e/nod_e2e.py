@@ -94,7 +94,7 @@ def host_main(shots):
     (tmp / "home/.config/nod/key").write_text("e2e-key\n")
     env = dict(os.environ, HOME=str(tmp / "home"), NOD_URL=BASE)
     senv = dict(os.environ, NOD_DATA=str(tmp / "data"), NOD_KEY_FILE=str(tmp / "key"), NOD_PUBLIC_URL=BASE)
-    srv = subprocess.Popen([sys.executable, str(REPO / "service/nod/server.py"), "--host", "127.0.0.1", "--port", str(PORT), "--dev"],
+    srv = subprocess.Popen([sys.executable, str(REPO / "service/nod/server.py"), "--host", "127.0.0.1", "--port", str(PORT), "--dev", "--classic"],
                            env=senv, stdout=open(tmp / "server.log", "w"), stderr=subprocess.STDOUT)
     try:
         for _ in range(50):
