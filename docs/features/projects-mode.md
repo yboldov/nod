@@ -33,8 +33,8 @@ rules/PROJECTS.md".
 
 **New project setup (1.0.2).** Once per project the coordinator checks
 access to nod and shows a card "Write the model rule into the project?":
-on "Write" the rule goes into the project instructions and Sonnet
-becomes the default thread model. If nod is unreachable, the coordinator
+on "Write" the rule goes into the project instructions and the `exec`
+model (Opus in the recommended set) becomes the default thread model. If nod is unreachable, the coordinator
 reminds the owner to pick the Default environment (it can't pick it
 itself). Details: `skills/workflow/projects.md`, section "New project
 setup".

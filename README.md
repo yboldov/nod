@@ -8,12 +8,14 @@ nod gives every Claude session the same habits:
 
 - **Decision pages.** Instead of a list of questions in chat, the agent
   publishes a page with options (one marked "recommended"), mockups and a
-  "Done" button on your own nod service, and waits for your answer.
+  "Done" button on your own nod service, and waits for your answer. A chat
+  on the page lets you ask about a question or have the page changed.
 - **A working process.** Roles (a dispatcher session and one thread per
   topic), a roadmap, a task brief before work, review before a PR, one PR
   merged at a time, logs of decisions and incidents.
 - **Git gates.** Hooks block commits and pushes with conflict markers, keys,
-  shared files in a topic branch or huge files.
+  shared files in a topic branch or huge files, block force pushes and ask
+  you before every PR merge.
 - **Token guards.** A hook blocks a subagent started without an explicit
   model, and reminders arrive when a session's context gets very large or
   its prompt cache has expired.
@@ -74,6 +76,8 @@ plugins/nod/
                                          and runs checks before commit and push
   hooks/gates.py                       — checks: conflict markers, keys, shared files
                                          in a topic branch, files over 5 MB
+  hooks/irreversible.py                — blocks a force push and deleting the default branch,
+                                         asks before a PR merge
   hooks/agent_model.py                 — blocks a subagent started without a `model`
   hooks/context_guard.py               — reminders on a very large context or an
                                          expired prompt cache

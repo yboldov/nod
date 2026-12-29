@@ -40,15 +40,30 @@ Only with the owner's permission: `KIT_ALLOW=<check>` in the command. In
 PowerShell, as a trailing comment (`git commit -m x # KIT_ALLOW=size`) or
 `$env:KIT_ALLOW='size'; git commit …`.
 
+## Actions that cannot be undone
+
+`irreversible.py` (PreToolUse: commands and the merge tools of GitHub and T3).
+
+- **Blocks** a force push and deleting the default branch on GitHub. Bypass
+  only with the owner's permission: `KIT_ALLOW=force` or `KIT_ALLOW=delete`.
+- **Asks the owner** with the app's own permission prompt before every PR
+  merge, even if project settings allow it. That is a second click after
+  "Merge".
+- It guards against mistakes, not against an attacker: it does not see a
+  command inside a script file, or a local `git merge` pushed to the default
+  branch.
+
 ## Token guards
 
 Two hooks turn text rules into reminders. They only advise, except that a
 subagent without a model is blocked.
 
 - **`agent_model.py`** (PreToolUse, `Agent|Task`). A subagent call without
-  `model` is blocked with a hint: `haiku` for search and reading, `sonnet`
-  for executing a plan, `opus` for a pre-PR review or real uncertainty.
-  `fork` and named subagent types (their definition sets the model) pass.
+  `model` is blocked with a hint: `haiku` for search and reading, `opus`
+  for code, unclear tasks and review, `sonnet` for small clear tasks and
+  texts. `fork` and named subagent types (their definition sets the model)
+  pass, except the built-in `Explore`, `Plan` and `web-fetch`: they may
+  inherit the session's expensive model.
   Works in every mode. If the project instructions hold a
   `Models (nod): …` line (written by the setup in Projects mode), the hint
   names that project's models.

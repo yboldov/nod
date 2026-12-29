@@ -5,12 +5,14 @@ on:
     paths:
       - "plugins/**"
       - "tests/**"
+      - "service/**"
       - ".github/workflows/**"
   push:
     branches: [main]
     paths:
       - "plugins/**"
       - "tests/**"
+      - "service/**"
       - ".github/workflows/**"
 
 concurrency:

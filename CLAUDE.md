@@ -37,7 +37,7 @@ skills. Use the sources:
 | setting up checks (CI) | `plugins/nod/skills/quality-gates/SKILL.md` |
 | the digest ("what is going on", "digest" — in the user's language) | `plugins/nod/skills/digest/SKILL.md` |
 
-3. The plugin's hooks (checks before commit and push, draft autosave) do not
+3. The plugin's hooks (checks before commit and push) do not
    run in such a session. Before each commit, check the staged diff for what
    the gates would block: conflict markers, anything that looks like a key or
    token, changes to the roadmap, backlog or frozen logs outside the default
