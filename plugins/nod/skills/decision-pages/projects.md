@@ -32,12 +32,12 @@ A thread started only to build a page for a topic that has not been
 planned yet is still a thread of its own: the coordinator starts it with a
 brief, as for any topic.
 
-## Mini-thread questions
+## Messages in the page chat
 
-A question from a mini-thread (`wait` exit 4) is not a request for the user
-and not a reason for a chat message: answer with `nod.py reply`, restart
-`wait`, end the turn with no reply to the project chat (rule 18). Details:
-"Mini-threads" in `SKILL.md`.
+A message in the page chat (`wait` exit 4) is not a request for the user and
+not a reason for a chat message: answer with `nod.py reply` (or change the page on the user's request), do what it prints,
+end the turn with no reply to the project chat (rule 18). Details: "The page chat"
+in `SKILL.md`.
 
 ## nod unreachable
 

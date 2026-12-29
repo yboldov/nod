@@ -91,365 +91,123 @@ class Base(unittest.TestCase):
         return subprocess.run(["sh", os.path.join(HOOKS, "run.sh"), script], input=json.dumps(data),
                               env=dict(self.env, **env), capture_output=True, text=True, timeout=120)
 
-    def touch(self, path, tool="Edit", key="file_path"):
-        p = self.hook("touched.py", {"tool_name": tool, "tool_input": {key: path}, "cwd": self.dir})
-        self.assertEqual((p.returncode, p.stdout), (0, ""))
 
-    def stop(self, cwd, active=False, **env):
-        return self.hook("autosave.py", {"cwd": cwd, "stop_hook_active": active}, **env)
+class CommitGates(Base):
+    """What gates.py catches before `git commit` and `git push`."""
 
-    def heads(self, remote):
-        out = self.git(remote, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads")
-        return dict(line.split() for line in out.splitlines())
+    def gate(self, repo, command="git commit -m x"):
+        return self.hook("gates.py", {"tool_name": "Bash", "cwd": repo, "tool_input": {"command": command}})
 
-    def state(self, repo):
-        """Everything a hook could change in a clone."""
-        return (self.git(repo, "rev-parse", "HEAD"), self.git(repo, "status", "--porcelain"),
-                self.git(repo, "for-each-ref"))
-
-    def history(self, remote):
-        return self.git(remote, "log", "--all", "-p")
-
-
-class Autosave(Base):
-    def test_claude_branch_gets_one_draft_and_it_is_pushed(self):
-        repo, remote = self.make("one")
-        self.write(repo, "a.txt", "two\n")
-        self.write(repo, "new.txt", "new\n")
-        p = self.stop(repo)
-        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
-        head = self.git(repo, "rev-parse", "HEAD")
-        self.assertEqual(self.heads(remote)[BRANCH], head)
-        self.assertEqual(self.git(repo, "rev-list", "--count", "main..HEAD"), "1")
-        message = self.git(repo, "log", "-1", "--format=%B")
-        self.assertTrue(message.startswith("draft: autosave"))
-        self.assertIn("Session: s-1", message)
-        self.assertEqual(self.git(repo, "status", "--porcelain"), "")
-        self.assertEqual(self.git(repo, "rev-parse", "--abbrev-ref", "@{u}"), "origin/" + BRANCH)
-        # A second reply with no changes adds nothing.
-        self.assertEqual(self.stop(repo).returncode, 0)
-        self.assertEqual(self.git(repo, "rev-parse", "HEAD"), head)
-
-    def test_commits_claude_made_but_did_not_push_are_pushed(self):
-        repo, remote = self.make("one")
-        self.write(repo, "a.txt", "two\n")
-        self.git(repo, "commit", "--quiet", "-am", "work")
-        self.assertEqual(self.stop(repo).returncode, 0)
-        self.assertEqual(self.heads(remote)[BRANCH], self.git(repo, "rev-parse", "HEAD"))
-        self.assertEqual(self.git(repo, "log", "-1", "--format=%s"), "work")
-
-    def test_branch_without_work_is_not_created_on_the_remote(self):
-        repo, remote = self.make("one")
-        self.stop(repo)
-        self.assertEqual(list(self.heads(remote)), ["main"])
-
-    def check_blocked(self, repo, remote, expect):
-        before, heads = self.state(repo), self.heads(remote)
-        p = self.stop(repo)
+    def blocked(self, repo, expect, command="git commit -m x"):
+        p = self.gate(repo, command)
         self.assertEqual(p.returncode, 2, p.stderr + p.stdout)
         self.assertIn(expect, p.stderr)
-        self.assertEqual(self.state(repo), before)
-        self.assertEqual(self.heads(remote), heads)
-        self.assertFalse(os.path.exists(os.path.join(repo, ".git", "index.lock")))
-        self.assertEqual(glob.glob(os.path.join(repo, ".git", "kit-autosave-index*")), [])
         return p
 
-    def test_fake_keys_are_never_committed_or_pushed(self):
+    def test_keys_are_blocked_and_not_repeated(self):
         for i, key in enumerate((AWS, GHP)):
-            for name, tracked in (("a.txt", True), ("fresh.txt", False)):
+            for name in ("a.txt", "fresh.txt"):
                 with self.subTest(key=key[:4], file=name):
-                    repo, remote = self.make("k%d%d" % (i, tracked))
+                    repo, _ = self.make("k%d%s" % (i, name[0]))
                     self.write(repo, name, "x = %s\n" % key)
-                    p = self.check_blocked(repo, remote, "secrets")
+                    p = self.blocked(repo, "secrets", "git add -A && git commit -m x")
                     self.assertNotIn(key, p.stderr + p.stdout)
-                    self.assertNotIn(key, self.history(remote))
 
-    def test_key_in_an_earlier_unpushed_commit_blocks_even_if_removed_later(self):
-        repo, remote = self.make("one")
-        self.write(repo, "a.txt", AWS + "\n")
-        self.git(repo, "commit", "--quiet", "-am", "oops")
-        self.write(repo, "a.txt", "clean\n")
-        self.git(repo, "commit", "--quiet", "-am", "removed")
-        self.check_blocked(repo, remote, "secrets")
-        self.write(repo, "b.txt", "more\n")
-        self.session = "s-2"
-        self.check_blocked(repo, remote, "secrets")
-        self.assertNotIn(AWS, self.history(remote))
-
-    def test_key_in_utf16_binary_message_and_merge(self):
-        repo, remote = self.make("utf16")
-        self.write(repo, "u.txt", (AWS + "\n").encode("utf-16"), "wb")
-        self.check_blocked(repo, remote, "secrets")
-        repo, remote = self.make("msg")
-        self.git(repo, "commit", "--quiet", "--allow-empty", "-m", "key " + GHP)
-        self.check_blocked(repo, remote, "message of commit")
-        repo, remote = self.make("merge")
-        self.git(repo, "checkout", "--quiet", "-b", "side", "main")
-        self.write(repo, "s.txt", "side\n")
-        self.git(repo, "add", "-A")
-        self.git(repo, "commit", "--quiet", "-m", "side")
-        self.git(repo, "push", "--quiet", "origin", "side")
-        self.git(repo, "checkout", "--quiet", BRANCH)
-        self.git(repo, "merge", "--quiet", "--no-ff", "--no-commit", "side")
-        self.write(repo, "s.txt", AWS + "\n")  # smuggled into the merge commit
-        self.git(repo, "add", "-A")
-        self.git(repo, "commit", "--quiet", "-m", "merge side")
-        self.check_blocked(repo, remote, "secrets")
-
-    def test_told_once_then_only_a_note_and_never_a_loop(self):
-        repo, remote = self.make("one")
-        self.write(repo, "a.txt", AWS + "\n")
-        p = self.stop(repo, active=True)
-        self.assertEqual(p.returncode, 0)
-        self.assertIn("systemMessage", p.stdout)
-        self.assertEqual(self.stop(repo).returncode, 2)
-        again = self.stop(repo)
-        self.assertEqual((again.returncode, again.stdout, again.stderr), (0, "", ""))
-        self.assertEqual(list(self.heads(remote)), ["main"])
-
-    def test_nothing_happens_on_the_default_branch(self):
-        repo, remote = self.make("one", branch="main")
-        self.write(repo, "a.txt", "two\n")
-        before, heads = self.state(repo), self.heads(remote)
-        p = self.stop(repo)
-        self.assertEqual(p.returncode, 0)
-        self.assertIn("systemMessage", p.stdout)
-        self.assertEqual((self.state(repo), self.heads(remote)), (before, heads))
-        self.assertEqual(self.stop(repo).stdout, "")  # reminded once per session
-        # A local commit on main is not pushed either.
-        self.git(repo, "commit", "--quiet", "-am", "local")
-        self.stop(repo)
-        self.assertEqual(self.heads(remote), heads)
-
-    def test_a_claude_branch_that_is_the_default_is_left_alone(self):
-        for how in ("known locally", "only the remote knows"):
-            with self.subTest(how):
-                repo, remote = self.make(how.split()[0])
-                self.git(repo, "push", "--quiet", "origin", BRANCH)
-                self.git(remote, "symbolic-ref", "HEAD", "refs/heads/" + BRANCH)
-                if how == "known locally":
-                    self.git(repo, "remote", "set-head", "origin", BRANCH)
-                else:
-                    self.git(repo, "remote", "set-head", "origin", "--delete")
-                self.write(repo, "a.txt", "two\n")
-                before, heads = self.state(repo), self.heads(remote)
-                self.assertEqual(self.stop(repo).returncode, 0)
-                self.assertEqual((self.state(repo), self.heads(remote)), (before, heads))
-
-    def test_other_branches_and_unfinished_operations_are_left_alone(self):
-        for name, branch in (("feature", "feature/x"), ("merging", BRANCH), ("detached", BRANCH)):
-            with self.subTest(name):
-                repo, remote = self.make(name, branch=branch)
-                if name == "merging":
-                    self.write(repo, ".git/MERGE_HEAD", self.git(repo, "rev-parse", "HEAD") + "\n")
-                if name == "detached":
-                    self.git(repo, "checkout", "--quiet", "--detach")
-                self.write(repo, "a.txt", "two\n")
-                before = self.state(repo)
-                p = self.stop(repo)
-                self.assertEqual((p.returncode, p.stdout), (0, ""))
-                self.assertEqual(self.state(repo), before)
-                self.assertEqual(list(self.heads(remote)), ["main"])
-
-    def test_untouched_repository_is_left_alone(self):
-        used, used_remote = self.make("used")
-        other, other_remote = self.make("other")
-        for repo in (used, other):
-            self.write(repo, "a.txt", "two\n")
-        before = self.state(other)
-        self.touch(os.path.join(used, "a.txt"))
-        self.assertEqual(self.stop(self.dir).returncode, 0)
-        self.assertIn(BRANCH, self.heads(used_remote))
-        self.assertEqual(self.state(other), before)
-        self.assertEqual(list(self.heads(other_remote)), ["main"])
-
-    def test_parent_folder_of_two_repositories_commits_only_the_touched_one(self):
-        parent = self.path("projects")
-        first, first_remote = self.make("first", parent)
-        second, second_remote = self.make("second", parent)
-        for repo in (first, second):
-            self.write(repo, "sub/n.ipynb", "{}\n")
-        before = self.state(first)
-        self.touch(os.path.join(second, "sub", "n.ipynb"), "NotebookEdit", "notebook_path")
-        self.assertEqual(self.stop(parent).returncode, 0)
-        self.assertIn(BRANCH, self.heads(second_remote))
-        self.assertEqual(self.state(first), before)
-        self.assertEqual(list(self.heads(first_remote)), ["main"])
-
-    def test_cwd_repository_is_handled_without_edits_recorded(self):
-        repo, remote = self.make("one")
-        self.write(repo, "deep/dir/f.txt", "f\n")
-        self.stop(os.path.join(repo, "deep", "dir"))
-        self.assertIn(BRANCH, self.heads(remote))
-
-    def test_size_shared_conflict_forbidden_and_secret_file_names(self):
+    def test_size_shared_conflict_and_forbidden(self):
         cases = (("big.bin", "x" * (5 * 1024 * 1024 + 1), "larger than 5 MB"),
                  ("docs/ROADMAP.md", "changed\n", "shared files"),
                  ("c.txt", "<" * 7 + " HEAD\n", "conflict markers"),
-                 ("plugins/p/bin/x", "x\n", "forbidden path"),
-                 (".env", "PASSWORD=hunter2\n", "usually hold secrets"),
-                 ("srv/app.env", "A=1\n", "usually hold secrets"))
+                 ("plugins/p/bin/x", "x\n", "forbidden path"))
         for i, (name, text, expect) in enumerate(cases):
             with self.subTest(name):
-                repo, remote = self.make("c%d" % i)
+                repo, _ = self.make("c%d" % i)
                 self.write(repo, name, text)
-                self.check_blocked(repo, remote, expect)
-        repo, remote = self.make("example")
-        self.write(repo, ".env.example", "PASSWORD=\n")
-        self.assertEqual(self.stop(repo).returncode, 0)
-        self.assertIn(BRANCH, self.heads(remote))
+                self.git(repo, "add", "-A")
+                self.blocked(repo, expect)
 
-    def test_log_entries_pass_and_frozen_archives_are_blocked(self):
-        repo, remote = self.make("entry")
+    def test_log_entries_pass(self):
+        repo, _ = self.make("entry")
         self.write(repo, "docs/decisions/2026-11-27-x.md", "## Topic\n")
         self.write(repo, "docs/incidents/2026-11-27-y.md", "- something\n")
-        self.assertEqual(self.stop(repo).returncode, 0)
-        self.assertIn(BRANCH, self.heads(remote))
+        self.git(repo, "add", "-A")
+        p = self.gate(repo)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+
+    def test_edit_and_deletion_of_archives_are_blocked(self):
         for i, name in enumerate(("docs/DECISIONS.md", "docs/INCIDENTS.md")):
-            with self.subTest(name):
-                repo, remote = self.make("frozen%d" % i, branch="main")
-                self.write(repo, name, "archive\n")
-                self.git(repo, "add", "-A")
-                self.git(repo, "commit", "--quiet", "-m", "archive")
-                self.git(repo, "push", "--quiet", "origin", "main")
-                self.git(repo, "checkout", "--quiet", "-b", BRANCH)
-                self.write(repo, name, "archive\nnew line\n")
-                self.check_blocked(repo, remote, "frozen archive")
+            for delete in (False, True):
+                with self.subTest(name, delete=delete):
+                    repo, _ = self.make("gate%d%d" % (i, delete), branch="main")
+                    self.write(repo, name, "archive\n")
+                    self.git(repo, "add", "-A")
+                    self.git(repo, "commit", "--quiet", "-m", "archive")
+                    self.git(repo, "push", "--quiet", "origin", "main")
+                    self.git(repo, "checkout", "--quiet", "-b", BRANCH)
+                    if delete:
+                        self.git(repo, "rm", "--quiet", name)
+                    else:
+                        self.write(repo, name, "archive\nmore\n")
+                    self.git(repo, "add", "-A")
+                    self.blocked(repo, "frozen archive")
 
-    def test_commit_gate_blocks_edit_and_deletion_of_archives(self):
-        for i, delete in enumerate((False, True)):
-            repo, remote = self.make("gate%d" % i, branch="main")
-            self.write(repo, "docs/DECISIONS.md", "archive\n")
-            self.git(repo, "add", "-A")
-            self.git(repo, "commit", "--quiet", "-m", "archive")
-            self.git(repo, "push", "--quiet", "origin", "main")
-            self.git(repo, "checkout", "--quiet", "-b", BRANCH)
-            if delete:
-                self.git(repo, "rm", "--quiet", "docs/DECISIONS.md")
-            else:
-                self.write(repo, "docs/DECISIONS.md", "archive\nmore\n")
-            self.git(repo, "add", "-A")
-            p = self.hook("gates.py", {"tool_name": "Bash", "cwd": repo,
-                                       "tool_input": {"command": "git commit -m x"}})
-            self.assertEqual(p.returncode, 2, p.stderr)
-            self.assertIn("frozen archive", p.stderr)
-
-    def test_more_key_kinds_and_secret_files(self):
-        cases = ((".npmrc", "//registry.example/:_auth" + "Token=" + "z9" * 12 + "\n", "npm registry login"),
-                 ("n.txt", "npm" + "_" + "b2" * 18 + "\n", "npm token"),
-                 ("config.py", 'K = "sk-' + "proj-" + "Ab3_dE-f" * 6 + '"\n', "API key"),
-                 ("aws.ini", "aws_secret" + "_access_key = " + "Ab1/" * 10 + "\n", "AWS secret key"),
-                 ("credentials", "[default]\n", "usually hold secrets"),
-                 ("secrets.yaml", "password: x\n", "usually hold secrets"),
-                 ("infra/terraform.tfstate", "{}\n", "usually hold secrets"))
-        for i, (name, text, expect) in enumerate(cases):
-            with self.subTest(name):
-                repo, remote = self.make("m%d" % i)
-                self.write(repo, name, text)
-                self.check_blocked(repo, remote, expect)
-        repo, remote = self.make("fine")
-        self.write(repo, ".npmrc", "legacy-peer-deps=true\n//r/:_auth" + "Token=${NPM_TOKEN}\n")
-        self.write(repo, "secrets.py", "def f():\n    pass\n")
-        self.assertEqual(self.stop(repo).returncode, 0)
-        self.assertIn(BRANCH, self.heads(remote))
-
-    def test_change_to_a_tracked_secret_file_is_blocked(self):
-        repo, remote = self.make("env", branch="main")
-        self.write(repo, ".env", "PASSWORD=\n")
-        self.git(repo, "add", "-f", ".env")
-        self.git(repo, "commit", "--quiet", "-m", "placeholder")
-        self.git(repo, "push", "--quiet", "origin", "main")
-        self.git(repo, "checkout", "--quiet", "-b", BRANCH)
-        self.write(repo, ".env", "PASSWORD=real-value\n")
-        self.check_blocked(repo, remote, "usually hold secrets")
-
-    def test_local_remote_runs_no_hooks_and_protected_one_gets_nothing(self):
-        repo, remote = self.make("one")
-        marker = self.path("remote-ran")
-        for name in ("pre-receive", "update", "post-receive", "post-update", "reference-transaction"):
-            hook = self.write(remote, "hooks/" + name, "#!/bin/sh\necho x >> '%s'\n" % marker)
-            os.chmod(hook, 0o755)
-        self.write(repo, "a.txt", "two\n")
-        self.stop(repo)
-        self.assertIn(BRANCH, self.heads(remote))
-        self.assertFalse(os.path.exists(marker))
-        repo, remote = self.make("two")
-        self.write(repo, "a.txt", "two\n")
-        p = self.stop(repo, KIT_PROTECT_EXTRA=self.path("remotes"))
-        self.assertIn("systemMessage", p.stdout)
-        self.assertEqual(list(self.heads(remote)), ["main"])
-        self.assertEqual(self.git(repo, "log", "-1", "--format=%s"), "start")
-
-    def test_network_and_local_remote_addresses(self):
-        for url in ("https://github.com/o/r", "ssh://git@host/r", "git@github.com:o/r.git", "host:r"):
-            self.assertIsNone(kitsafe.local_remote("/w", url), url)
-        for url in ("/data/projects/r", "../r.git", "file:///srv/r", "C:\\code\\r.git", "C:/code/r"):
-            self.assertIsNotNone(kitsafe.local_remote("/w", url), url)
-
-    def test_deleting_a_shared_file_is_blocked_and_merging_main_is_not(self):
-        repo, remote = self.make("del")
-        os.remove(os.path.join(repo, "docs", "ROADMAP.md"))
-        self.check_blocked(repo, remote, "shared files")
-        repo, remote = self.make("upd")
+    def test_push_is_checked_and_merging_main_is_not_a_shared_edit(self):
+        repo, _ = self.make("upd")
         self.write(repo, "mine.txt", "m\n")
-        self.stop(repo)
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "--quiet", "-m", "mine")
         self.git(repo, "checkout", "--quiet", "main")
         self.write(repo, "docs/ROADMAP.md", "plan 2\n")
         self.git(repo, "commit", "--quiet", "-am", "plan")
         self.git(repo, "push", "--quiet", "origin", "main")
         self.git(repo, "checkout", "--quiet", BRANCH)
         self.git(repo, "merge", "--quiet", "--no-edit", "main")
-        p = self.stop(repo)
-        self.assertEqual((p.returncode, p.stderr, p.stdout), (0, "", ""))
-        self.assertEqual(self.heads(remote)[BRANCH], self.git(repo, "rev-parse", "HEAD"))
+        self.assertEqual(self.gate(repo, "git push").returncode, 0)
+        self.write(repo, "docs/ROADMAP.md", "mine\n")
+        self.git(repo, "commit", "--quiet", "-am", "roadmap")
+        self.blocked(repo, "shared files", "git push")
+
+
+class SyncReportSafety(Base):
+    """sync_report.py runs by itself, so it must not run anything a repository brings along."""
+
+    def outdated(self, name, parent=None):
+        repo, remote = self.make(name, parent, branch="main")
+        self.write(repo, "a.txt", "two\n")  # reported: uncommitted changes on the default branch
+        return repo, remote
+
+    def report(self, repo, **env):
+        return self.hook("sync_report.py", {"cwd": repo}, **env).stdout
 
     def test_repository_hooks_do_not_run(self):
-        repo, remote = self.make("one")
+        repo, _ = self.outdated("one")
         marker = self.path("ran")
-        for name in ("pre-commit", "commit-msg", "pre-push", "post-index-change", "reference-transaction",
-                     "post-commit"):
-            hook = self.write(repo, ".git/hooks/" + name, "#!/bin/sh\necho %s >> '%s'\n" % (name, marker))
+        for name in ("post-index-change", "reference-transaction"):
+            hook = self.write(repo, ".git/hooks/" + name, "#!/bin/sh\necho x >> '%s'\n" % marker)
             os.chmod(hook, 0o755)
-        self.write(repo, "a.txt", "two\n")
-        self.stop(repo)
-        self.hook("sync_report.py", {"cwd": repo})
-        self.assertIn(BRANCH, self.heads(remote))
-        self.assertFalse(os.path.exists(marker), open(marker).read() if os.path.exists(marker) else "")
+        self.assertIn("uncommitted", self.report(repo))
+        self.assertFalse(os.path.exists(marker))
 
-    def test_config_that_runs_programs_stops_the_hooks(self):
+    def test_config_that_runs_programs_stops_the_hook(self):
         for i, (key, value) in enumerate((("filter.x.clean", "touch RAN"), ("core.sshCommand", "touch RAN"),
                                           ("credential.helper", "!touch RAN"),
                                           ("url.file:///tmp/.insteadOf", "https://example.invalid/"),
                                           ("diff.external", "touch RAN"))):
             with self.subTest(key):
-                repo, remote = self.make("cfg%d" % i)
+                repo, _ = self.outdated("cfg%d" % i)
                 self.git(repo, "config", key, value)
                 self.write(repo, ".gitattributes", "*.txt filter=x\n")
-                self.write(repo, "a.txt", "two\n")
-                p = self.stop(repo)
-                self.assertEqual(p.returncode, 0)
-                self.assertIn("systemMessage", p.stdout)
-                self.assertEqual(list(self.heads(remote)), ["main"])
+                self.assertEqual(self.report(repo), "")
                 self.assertFalse(os.path.exists(os.path.join(repo, "RAN")))
+                self.assertFalse(os.path.exists(os.path.join(repo, ".git", "FETCH_HEAD")))
 
     def test_protected_folders_are_never_touched(self):
-        repo, remote = self.make("live", self.path("live"))
-        self.write(repo, "a.txt", "two\n")
-        before = self.state(repo)
-        env = {"KIT_PROTECT_EXTRA": self.path("live")}
-        self.touch(os.path.join(repo, "a.txt"))
-        p = self.stop(repo, **env)
-        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+        repo, _ = self.outdated("live", self.path("live"))
+        self.assertEqual(self.report(repo, KIT_PROTECT_EXTRA=self.path("live")), "")
+        self.assertFalse(os.path.exists(os.path.join(repo, ".git", "FETCH_HEAD")))
         # a work tree elsewhere whose git folder is protected
         tree = self.path("elsewhere")
         self.git(repo, "worktree", "add", "--quiet", "-b", "claude/other", tree)
-        self.write(tree, "a.txt", "three\n")
-        self.stop(tree, **env)
-        self.assertEqual(self.git(tree, "log", "-1", "--format=%s"), "start")
-        self.assertEqual(self.state(repo)[:2], before[:2])
-        self.assertEqual(list(self.heads(remote)), ["main"])
-        self.assertEqual(self.hook("sync_report.py", {"cwd": repo}, **env).stdout, "")
-        self.assertFalse(os.path.exists(os.path.join(repo, ".git", "FETCH_HEAD")))
+        self.assertEqual(self.report(tree, KIT_PROTECT_EXTRA=self.path("live")), "")
 
     @unittest.skipUnless(os.name == "posix", "server paths")
     def test_server_live_folders_are_protected_by_default(self):
@@ -459,103 +217,11 @@ class Autosave(Base):
 
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "needs root")
     def test_repository_of_another_user_is_left_alone(self):
-        repo, remote = self.make("theirs")
-        self.write(repo, "a.txt", "two\n")
+        repo, _ = self.outdated("theirs")
         for top, dirs, files in os.walk(repo):
             for n in [top] + [os.path.join(top, x) for x in dirs + files]:
                 os.lchown(n, 65534, 65534)
-        index = os.stat(os.path.join(repo, ".git", "index"))
-        p = self.stop(repo)
-        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
-        self.assertEqual(self.hook("sync_report.py", {"cwd": repo}).stdout, "")
-        after = os.stat(os.path.join(repo, ".git", "index"))
-        self.assertEqual((after.st_uid, after.st_mtime_ns), (index.st_uid, index.st_mtime_ns))
-        self.assertEqual(list(self.heads(remote)), ["main"])
-
-    def test_worktree_nested_repository_and_busy_index(self):
-        repo, remote = self.make("one", branch="main")
-        tree = os.path.join(repo, ".claude", "worktrees", "w")
-        self.git(repo, "worktree", "add", "--quiet", "-b", "claude/w", tree)
-        self.write(tree, "a.txt", "two\n")
-        self.stop(tree)
-        self.assertEqual(self.heads(remote)["claude/w"], self.git(tree, "rev-parse", "HEAD"))
-        self.git(repo, "checkout", "--quiet", "-b", "claude/outer")
-        self.write(repo, "b.txt", "b\n")
-        self.stop(repo)
-        self.assertNotIn(".claude/worktrees", self.git(repo, "ls-tree", "-r", "--name-only", "HEAD"))
-        self.assertIn("claude/outer", self.heads(remote))
-        lock = self.write(repo, ".git/index.lock", "")
-        head = self.git(repo, "rev-parse", "HEAD")
-        self.write(repo, "c.txt", "c\n")
-        self.assertEqual(self.stop(repo).returncode, 0)
-        self.assertEqual(self.git(repo, "rev-parse", "HEAD"), head)
-        self.assertTrue(os.path.exists(lock))
-
-    def test_failed_push_is_only_a_warning(self):
-        repo, remote = self.make("one")
-        self.git(repo, "remote", "set-url", "--push", "origin", self.path("missing.git"))
-        self.write(repo, "a.txt", "two\n")
-        p = self.stop(repo)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("systemMessage", p.stdout)
-        self.assertEqual(self.git(repo, "log", "-1", "--format=%s"), "draft: autosave")
-
-    def test_rewritten_branch_is_never_forced(self):
-        repo, remote = self.make("one")
-        self.write(repo, "a.txt", "two\n")
-        self.stop(repo)
-        pushed = self.heads(remote)[BRANCH]
-        self.git(repo, "commit", "--quiet", "--amend", "-m", "rewritten")
-        p = self.stop(repo)
-        self.assertEqual(p.returncode, 0)
-        self.assertIn("systemMessage", p.stdout)
-        self.assertEqual(self.heads(remote)[BRANCH], pushed)
-
-    def test_broken_input_and_strange_session_id(self):
-        for text in ("", "not json", "[]"):
-            p = subprocess.run(["sh", os.path.join(HOOKS, "run.sh"), "autosave.py"], input=text,
-                               cwd=self.dir, env=self.env, capture_output=True, text=True)
-            self.assertEqual(p.returncode, 0, p.stderr)
-        self.session = "../../evil"
-        repo, _ = self.make("one")
-        self.touch(os.path.join(repo, "a.txt"))
-        self.assertEqual(os.listdir(self.tmp), ["kit-touched-.._.._evil"])
-
-    def test_without_identity_nothing_is_saved_and_the_fix_is_told_once(self):
-        repo, remote = self.make("one")
-        self.forget_identity()
-        self.write(repo, "a.txt", "two\n")
-        before = self.state(repo)
-        p = self.stop(repo)
-        self.assertEqual((p.returncode, p.stderr), (0, ""))
-        message = json.loads(p.stdout)["systemMessage"]
-        self.assertIn("git config --global user.name", message)
-        self.assertIn("git config --global user.email", message)
-        self.assertEqual(self.state(repo), before)
-        self.assertNotIn(BRANCH, self.heads(remote))
-        self.assertFalse(os.path.exists(os.path.join(repo, ".git", "index.lock")))
-        self.assertEqual(self.stop(repo).stdout, "")
-
-    def test_without_identity_commits_already_made_are_still_pushed(self):
-        repo, remote = self.make("one")
-        self.write(repo, "a.txt", "two\n")
-        self.git(repo, "commit", "--quiet", "-am", "work")
-        self.forget_identity()
-        p = self.stop(repo)
-        self.assertEqual((p.returncode, p.stdout), (0, ""), p.stderr)
-        self.assertEqual(self.heads(remote)[BRANCH], self.git(repo, "rev-parse", "HEAD"))
-
-    def test_a_different_failure_is_not_swallowed(self):
-        repo, _ = self.make("one")
-
-        def stop_with_index(content):
-            with open(os.path.join(repo, ".git", "index"), "wb") as f:
-                f.write(content)
-            return self.stop(repo).stdout
-
-        self.assertIn("smaller than expected", stop_with_index(b"short"))
-        self.assertEqual(stop_with_index(b"short"), "")
-        self.assertIn("index file corrupt", stop_with_index(b"x" * 200))
+        self.assertEqual(self.report(repo), "")
 
 
 class SessionStart(Base):
@@ -917,13 +583,15 @@ class AgentModel(Base):
         return self.hook("agent_model.py", {"tool_name": "Agent", "tool_input": tool_input})
 
     def test_generic_agent_without_model_is_blocked(self):
-        for kind in ({}, {"subagent_type": "general-purpose"}, {"subagent_type": "claude"}):
+        for kind in ({}, {"subagent_type": "general-purpose"}, {"subagent_type": "claude"},
+                     {"subagent_type": "Explore"}, {"subagent_type": "Plan"}, {"subagent_type": "web-fetch"}):
             p = self.call(prompt="find x", **kind)
             self.assertEqual(p.returncode, 2, kind)
             self.assertIn("model", p.stderr)
 
     def test_model_fork_and_named_types_pass(self):
-        for kind in ({"model": "haiku"}, {"subagent_type": "fork"}, {"subagent_type": "Explore"},
+        for kind in ({"model": "haiku"}, {"subagent_type": "fork"}, {"subagent_type": "reviewer"},
+                     {"subagent_type": "Explore", "model": "haiku"},
                      {"subagent_type": "general-purpose", "model": "sonnet"}):
             p = self.call(prompt="find x", **kind)
             self.assertEqual((p.returncode, p.stderr), (0, ""), kind)
@@ -939,26 +607,26 @@ class AgentModel(Base):
                                             "tool_input": {"prompt": "find x"}})
 
     def test_project_line_names_this_projects_models(self):
-        line = ("Models (nod): plan=claude-fable-5-2; exec=claude-opus-5-5; coord=claude-opus-5-5; "
-                "search=claude-sonnet-5-5. Pass these full IDs.")
+        line = ("Models (nod): plan=claude-fable-5-2; exec=claude-opus-5-6; coord=claude-opus-5-6; "
+                "search=claude-sonnet-5-6. Pass these full IDs.")
         p = self.blocked(self.transcript("<project-instructions>\n" + line + "\n</project-instructions>"))
         self.assertEqual(p.returncode, 2)
         self.assertIn("Models (nod)", p.stderr)
         self.assertIn("search, reading, summaries: `sonnet`", p.stderr)
-        self.assertIn("executing a plan, routine work: `opus`", p.stderr)
-        self.assertIn("pre-PR review: `opus`", p.stderr)  # fable maps to opus
+        self.assertIn("code, routine work: `opus`", p.stderr)
+        self.assertIn("plans, review: `fable`", p.stderr)
 
     def test_a_rule_text_mentioning_the_line_does_not_hide_the_real_one(self):
         text = ("8. the project's `Models (nod):` line wins\n"
-                "Models (nod): plan=claude-opus-5-5; exec=claude-opus-5-5; coord=claude-sonnet-5-5; "
+                "Models (nod): plan=claude-opus-5-6; exec=claude-opus-5-6; coord=claude-sonnet-5-6; "
                 "search=claude-haiku-5-5.")
         p = self.blocked(self.transcript(text))
-        self.assertIn("executing a plan, routine work: `opus`", p.stderr)
+        self.assertIn("code, routine work: `opus`", p.stderr)
 
     def test_without_the_line_or_with_a_broken_transcript_the_old_message(self):
         old = "`haiku` for search, reading and summaries"
         cases = (self.transcript("no models here"), self.path("missing.jsonl"),
-                 self.transcript("Models (nod): plan=claude-opus-5-5; exec=claude-sonnet-5-5"))
+                 self.transcript("Models (nod): plan=claude-opus-5-6; exec=claude-sonnet-5-6"))
         for path in cases:
             p = self.blocked(path)
             self.assertEqual(p.returncode, 2, path)
@@ -968,8 +636,8 @@ class AgentModel(Base):
         self.assertIn(old, p.stderr)
 
     def test_a_model_still_passes_with_the_line(self):
-        path = self.transcript("Models (nod): plan=claude-opus-5-5; exec=claude-sonnet-5-5; "
-                               "coord=claude-sonnet-5-5; search=claude-haiku-5-5.")
+        path = self.transcript("Models (nod): plan=claude-opus-5-6; exec=claude-sonnet-5-6; "
+                               "coord=claude-sonnet-5-6; search=claude-haiku-5-5.")
         p = self.hook("agent_model.py", {"tool_name": "Agent", "transcript_path": path,
                                          "tool_input": {"prompt": "x", "model": "opus"}})
         self.assertEqual((p.returncode, p.stderr), (0, ""))
@@ -987,6 +655,86 @@ class AgentModel(Base):
         with open(os.path.join(HOOKS, "hooks.json"), encoding="utf-8") as f:
             pre = json.load(f)["hooks"]["PreToolUse"]
         self.assertTrue(any(e["matcher"] == "Agent|Task" and "agent_model.py" in e["hooks"][0]["command"] for e in pre))
+
+
+class Irreversible(Base):
+    def call(self, command="", tool="Bash", cwd=None):
+        return self.hook("irreversible.py", {"tool_name": tool, "cwd": cwd or self.dir,
+                                             "tool_input": {"command": command}})
+
+    def test_force_push_is_blocked(self):
+        for command in ("git push --force", "git push -f origin x", "git push -uf origin x", "git push --mirror",
+                        "git push --force-with-lease=x origin x", "git push origin +x", "git -C /tmp push origin +x:y",
+                        "echo a && sudo git push -f", "bash -c 'git push -f'",
+                        "git push \\\n  --force", "git push -u origin x \\\n  --force", "cd /tmp # go\ngit push --force",
+                        "git push origin $(git branch --show-current) --force", "timeout 60 git push --force",
+                        "timeout -k 5 60s git push -f", "env -u X git push -f", "sudo -u bob git push -f",
+                        "cat <<EOF && git push -f\nx\nEOF", "x=$(git push -f)",
+                        "gh api -X PATCH repos/a/b/git/refs/heads/x -F force=true -f sha=abc"):
+            p = self.call(command)
+            self.assertEqual(p.returncode, 2, command)
+            self.assertIn("force push", p.stderr)
+        self.assertEqual(self.call("git push -f", tool="PowerShell").returncode, 2)
+
+    def test_deleting_the_default_branch_is_blocked(self):
+        repo, _ = self.make("trunk", branch="main")
+        self.git(repo, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+        self.git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+        for command in ("git push origin --delete main", "git push -d origin trunk", "git push origin :refs/heads/trunk",
+                        "gh api -X DELETE repos/a/b/git/refs/heads/main",
+                        "gh api --method=DELETE repos/a/b/git/refs/heads/main"):
+            p = self.call(command, cwd=repo)
+            self.assertEqual(p.returncode, 2, command)
+            self.assertIn("default branch", p.stderr)
+
+    def test_ordinary_commands_pass_silently(self):
+        for command in ("git push", "git push -u origin claude/x", "git push origin HEAD:main",
+                        "git push origin --delete claude/old", "git push origin :claude/old",
+                        "git commit -m 'git push --force'", "gh pr view 5", "gh pr create --title 'merge it'",
+                        "gh api repos/a/b/pulls/5", "gh api -X DELETE repos/a/b/git/refs/heads/claude/x",
+                        "git fetch --force", "ls -f", "gh pr checks 5",
+                        "git push origin x # note\nrm -f y", "git push origin x # don't\ngh pr create -f",
+                        "gh pr view 5 # look\ngit merge x", 'cat <<"EOF"\ngit push --force\nEOF',
+                        "cat > n.md <<'END-X'\ngit push --force\nEND-X", 'git commit -F - <<"EOF"\ngh pr merge 5\nEOF',
+                        "git push origin $(rm -f x; echo y)", "gh pr list --search merge",
+                        "gh pr create --title merge --body x", "gh pr comment 5 --body merge", "gh pr merge --help",
+                        "gh issue create --title pr --body merge", "gh pr merge 5 --disable-auto",
+                        "gh api repos/a/b/pulls/5/merge",
+                        "gh api repos/a/b/issues/5/comments -f body='see /pulls/5/merge'"):
+            p = self.call(command)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""), command)
+
+    def test_escape_hatch(self):
+        self.assertEqual(self.call("KIT_ALLOW=force git push -f").returncode, 0)
+        self.assertEqual(self.call("KIT_ALLOW=size git push -f").returncode, 2)
+        self.assertEqual(self.call("KIT_ALLOW=force git push -f --delete origin main").returncode, 2)
+
+    def asks(self, p):
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"], "ask")
+
+    def test_merges_ask(self):
+        for command in ("gh pr merge 5 --squash", "gh -R a/b pr merge 5", "KIT_ALLOW=force gh pr merge 5",
+                        "gh api -X PUT repos/a/b/pulls/5/merge",
+                        "gh api \\\n  -XPUT \\\n  repos/a/b/pulls/5/merge", "timeout 60 gh pr merge 5",
+                        "gh --hostname x api repos/a/b/pulls/5/merge --method=PUT", "gh pr -R a/b merge 5",
+                        "git status  # check\ngh pr merge 5 --squash", "gh api repos/a/b/merges -f base=main",
+                        "gh api graphql -f query='mutation { mergePullRequest(input: {}) { x } }'"):
+            self.asks(self.call(command))
+        for tool in ("mcp__github__merge_pull_request", "mcp__t3-code__pull_request_merge",
+                     "mcp__github__enable_pr_auto_merge"):
+            self.asks(self.call(tool=tool))
+        self.assertEqual(self.call(tool="mcp__github__list_pull_requests").stdout, "")
+
+    def test_a_block_wins_over_a_merge_question(self):
+        self.assertEqual(self.call("git push -f && gh pr merge 5").returncode, 2)
+
+    def test_hooks_json_wires_it(self):
+        with open(os.path.join(HOOKS, "hooks.json"), encoding="utf-8") as f:
+            pre = json.load(f)["hooks"]["PreToolUse"]
+        wired = [e["matcher"] for e in pre if any("irreversible.py" in h["command"] for h in e["hooks"])]
+        for tool in ("Bash", "PowerShell", "mcp__github__merge_pull_request", "mcp__t3-code__pull_request_merge"):
+            self.assertTrue(any(re.fullmatch(m, tool) for m in wired), tool)
 
 
 class ContextGuard(Base):

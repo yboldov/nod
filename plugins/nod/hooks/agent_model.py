@@ -4,8 +4,9 @@
 expensive one). Exit code 2 and a reason on stderr block the call.
 
 Passes: a `model` is given; `subagent_type` is `fork` (a fork ignores `model`);
-any other named type (its definition sets the model). Any internal error lets
-the call through."""
+any other named type (its definition sets the model). The built-in `Explore`,
+`Plan` and `web-fetch` need one too: they may inherit the session's model. Any
+internal error lets the call through."""
 import os
 import re
 import sys
@@ -13,19 +14,19 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import kitsafe as ks  # noqa: E402
 
-GENERIC = {"", "general-purpose", "claude"}
-MESSAGE = ("nod: start the subagent with an explicit `model`: `haiku` for search, reading and summaries, "
-           "`sonnet` for executing a plan or routine work, `opus` only for a pre-PR review or real "
-           "uncertainty (rule 'Model by task'). Without it the subagent inherits this session's model.")
+GENERIC = {"", "general-purpose", "claude", "explore", "plan", "web-fetch"}
+MESSAGE = ("nod: start the subagent with an explicit `model`: `haiku` for search, reading and summaries (no edits), "
+           "`opus` for code, unclear problems and review, `sonnet` for small well-scoped tasks and texts "
+           "(\"Model by task\" in nod:workflow). Without it the subagent may inherit this session's model.")
 
 LINE_RE = re.compile(r"Models \(nod\):([^\n]*)")
 ROLE_RE = re.compile(r"\b(plan|exec|coord|search)=([A-Za-z0-9._-]+)")
-SHORT = (("opus", "opus"), ("sonnet", "sonnet"), ("haiku", "haiku"), ("fable", "opus"))
+SHORT = (("opus", "opus"), ("sonnet", "sonnet"), ("haiku", "haiku"), ("fable", "fable"))
 READ_LIMIT = 256 * 1024
 
 
 def short_name(model_id):
-    """Short Agent `model` name for a full ID (fable is not known to Agent: opus)."""
+    """Short Agent `model` name for a full ID."""
     low = model_id.lower()
     for key, short in SHORT:
         if key in low:
@@ -60,8 +61,8 @@ def message(data):
     if not roles:
         return MESSAGE
     return ("nod: start the subagent with an explicit `model`. In this project (line `Models (nod):`): "
-            "search, reading, summaries: `%(search)s`; executing a plan, routine work: `%(exec)s`; "
-            "brief, plan, pre-PR review: `%(plan)s`. Without `model` the subagent inherits this "
+            "search, reading, summaries: `%(search)s`; code, routine work: `%(exec)s`; "
+            "unclear problems, plans, review: `%(plan)s`. Without `model` the subagent may inherit this "
             "session's model." % roles)
 
 

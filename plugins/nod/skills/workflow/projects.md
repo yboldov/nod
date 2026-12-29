@@ -28,9 +28,9 @@ standalone mode (`standalone.md`) do not.
 - A topic outside its task, or a new idea, goes to the coordinator as one
   short message. Another thread is messaged only when its work depends on
   that thread's work (or the reverse).
-- For a split task (rule 8), the plan thread writes the plan file to the
-  project files (`/mnt/project-files/plans/<topic>.md`) and stops; the
-  coordinator starts the exec thread with its path.
+- A large task's plan file goes to the project files
+  (`/mnt/project-files/plans/<topic>.md`). The same thread carries it out,
+  or the coordinator starts a fresh one on the same model with its path.
 
 **Subagents** are described in `SKILL.md`.
 
@@ -57,29 +57,26 @@ possible; if a thread was already started, do it in the same turn.
 
    | Label | plan | exec | coord | search |
    |---|---|---|---|---|
-   | "Economy" (recommended) | opus | sonnet | sonnet | haiku |
-   | "Stronger" | opus | opus | sonnet | haiku |
+   | "Stronger" (recommended) | opus | opus | sonnet | haiku |
+   | "Economy" | opus | sonnet | sonnet | haiku |
    | "Maximum" | fable | opus | opus | sonnet |
    | "By role" | a nod page, below | | | |
 
-   Roles: `plan` = brief, plan, questions to the user, the subagent review
-   of sensitive changes; `exec` = executing a written plan, routine
-   threads, the project's default thread model; `coord` = the coordinator
-   itself; `search` = subagents for search, reading, summaries. Full IDs:
-   `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`,
-   `claude-haiku-5-5`.
+   "Economy" is for saving the usage limit. Roles: `plan` = unclear tasks,
+   briefs and plans of large ones, the subagent review of sensitive changes;
+   `exec` = code and routine threads, the project's default thread model; `coord` = the coordinator itself; `search` = subagents for
+   search, reading, summaries. Full IDs: `claude-fable-5-2`,
+   `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5`.
    "By role": publish a nod page "Models for project <name>" (skill
-   `nod:decision-pages`): four questions (`plan`, `exec`, `coord`,
-   `search`), options Fable / Opus / Sonnet / Haiku, "recommended" on the
-   "Economy" value, "Accept all recommendations" gives that set. Wait for
-   "Done". If nod is unreachable (step 1 failed): four cards in a row, one
-   per role.
+   `nod:decision-pages`): four questions (`plan`, `exec`, `coord`, `search`),
+   options Fable / Opus / Sonnet / Haiku, "recommended" on the "Stronger" value,
+   "Use suggestions" (the button that takes the recommendations) gives that set. Wait for "Done". If nod is
+   unreachable (step 1 failed): four cards in a row, one per role.
 4. On the answer: call `update_project_settings` once.
    - Instructions: the existing text kept, the text below appended (a write
      replaces the whole text), with the `Models (nod):` line filled from the
      answer. If a `Models (nod):` line is already there, replace that one
-     line in place. An older "Model by stage" paragraph that names
-     models is replaced by the paragraph below; all other text is kept.
+     line in place. An older "Model by stage" paragraph is replaced by the paragraph below; all other text is kept.
    - `model_id`: the `exec` model.
    If the call is not available or fails: post the text in a code block
    and ask the user to paste it and pick the `exec` model in [the project
@@ -95,17 +92,16 @@ possible; if a thread was already started, do it in the same turn.
 
 Text for the project instructions (`<...>` filled from the answer; the
 line is machine-readable, `hooks/agent_model.py` reads it; subagents take
-short names, `fable` as `opus`):
+short names):
 
     Models (nod): plan=<id>; exec=<id>; coord=<id>; search=<id>. Pass these full IDs to start_thread; subagents use the short name.
-    Model by stage (the user's rule): the plan role writes briefs, plans,
-    questions to the user and the subagent review of sensitive changes;
-    the exec role executes a written plan and runs routine threads; the
-    coord role is the coordinator; the search role reads and searches in
-    subagents. Split plan and execution into two threads only for large
-    tasks; otherwise one thread on the model that fits the task. Always
-    pass a full model ID to start_thread, taken from the Models (nod) line.
-    Talk to the user in the user's language, in plain words.
+    Model by role (the user's rule): the plan role takes unclear tasks, plans
+    of large ones and the subagent review of sensitive changes; the exec
+    role writes code and runs routine threads; the coord role is the
+    coordinator; the search role reads and searches in subagents and never
+    edits. A large task runs entirely on the plan role, code included. Always pass a full model ID to
+    start_thread, taken from the Models (nod) line. Talk to the user in
+    the user's language, in plain words.
 
 ## Changing the models
 

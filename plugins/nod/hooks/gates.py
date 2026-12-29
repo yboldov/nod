@@ -49,10 +49,13 @@ ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # ways to name git and to change folder.
 PS_ALLOW_RE = re.compile(r"\$(?i:env:KIT_ALLOW)\s*=\s*['\"]([a-z,]+)['\"]")
 PS_ASSIGN_RE = re.compile(r"^\$[\w:]+\+?=")
+GH_RE = re.compile(r"(^|[\\/])gh(\.exe)?$", re.I)
 PS_GIT_RE = re.compile(r"(^|[\\/])git(\.exe|\.cmd)?$", re.I)  # git by its basename, used for both shells
 # Bash: words skipped before the command, and wrappers that may take options first.
 SH_SKIP = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "(", "time", "command", "exec", "nohup"}
-SH_WRAP = {"sudo", "env", "nice"}
+# and, per wrapper, the short options that take a value.
+SH_WRAP = {"sudo": "CDghpRrTtUu", "env": "Cu", "nice": "n", "timeout": "ks"}
+HEREDOC_RE = re.compile(r"""(?<!<)<<-?[ \t]*(['"]?)([\w.-]+)\1([^\n]*)\n.*?^\t*\2[ \t]*$""", re.S | re.M)
 # Nested shells: `bash -c "<text>"`, `cmd /c <rest>`, `pwsh -Command <rest>`.
 SHELL_RE = re.compile(r"(^|[\\/])(ba|da|z|k)?sh(\.exe)?$", re.I)
 CMD_RE = re.compile(r"(^|[\\/])cmd(\.exe)?$", re.I)
@@ -90,21 +93,31 @@ def git_call(words):
 
 def sh_segments(cmd):
     """A Bash command as simple commands, each a list of words."""
-    # Drop heredoc bodies, then split into simple commands; quoted text
-    # (commit messages, PR bodies) stays inside its word.
-    body = re.sub(r"<<-?\s*'?(\w+)'?.*?^\1$", "", cmd, flags=re.S | re.M)
+    # Drop heredoc bodies, join continued lines, then split into simple
+    # commands; quoted text (commit messages, PR bodies) stays inside its word.
+    # shlex eats the newline that ends a comment, so every newline is doubled.
+    body = HEREDOC_RE.sub(r"\3", cmd)
+    body = re.sub(r"\\\r?\n", " ", body).replace("\n", "\n\n")
     segments = []
     try:
         lex = shlex.shlex(body, posix=True, punctuation_chars="();<>|&\n")
         lex.whitespace = " \t\r"
         lex.whitespace_split = True
-        words = []
+        words, outer = [], []
         for tok in lex:
-            if tok and set(tok) <= set("();<>|&\n"):
-                segments.append(words)
-                words = []
-            else:
+            if not tok or not set(tok) <= set("();<>|&\n"):
                 words.append(tok)
+                continue
+            for c in tok:
+                if c == "(":  # `$(...)` is a command of its own, then the outer one goes on
+                    inside = bool(words) and words[-1].endswith("$")
+                    outer.append(words if inside else [])
+                    if not inside:
+                        segments.append(words)
+                    words = []
+                else:
+                    segments.append(words)
+                    words = outer.pop() if c == ")" and outer else []
         segments.append(words)
     except ValueError:  # unbalanced quotes: fall back to a rough split
         body = QUOTED_RE.sub("''", body)
@@ -221,8 +234,10 @@ def sh_unwrap(words):
             words = words[1:]
         elif base in SH_WRAP:
             words = words[1:]
-            while words and (words[0].startswith("-") or ASSIGN_RE.match(words[0]) or
-                             (base == "nice" and words[0].isdigit())):
+            while words and (words[0].startswith("-") or ASSIGN_RE.match(words[0])):
+                valued = len(words[0]) == 2 and words[0][1] in SH_WRAP[base]
+                words = words[2 if valued else 1:]
+            if base == "timeout":  # the duration
                 words = words[1:]
         else:
             break
@@ -244,7 +259,7 @@ def nested_shell(words):
 
 
 def parse(cmd, cwd, powershell=False, depth=0):
-    """Git calls in a shell command: list of (sub, args, dir)."""
+    """Git calls in a shell command: list of (sub, args, dir). A `gh` call is ("gh", args, dir)."""
     return parse_segments((ps_segments if powershell else sh_segments)(cmd), cwd, powershell, depth)
 
 
@@ -292,6 +307,8 @@ def parse_segments(segments, cwd, powershell, depth):
             if sub:
                 may_create = may_create or sub in GIT_MKDIR
                 calls.append((sub, args, join(cur, cdir) if cdir else cur))
+        elif GH_RE.search(words[0]):
+            calls.append(("gh", words[1:], cur))
     return calls
 
 

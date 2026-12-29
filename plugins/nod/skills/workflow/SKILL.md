@@ -88,6 +88,12 @@ default branch (e.g. infra): work on a branch, review if sensitive, then
 the default branch. Never review the same diff twice: a second review is
 only for new changes made after the first.
 
+**How much to check.** Run the tests for what you changed once, the full
+suite once at the end. No benchmarks, old-versus-new comparisons or re-runs
+of passing tests unless asked: current models check a lot by default and
+that takes time. For a bug that is hard to reproduce or a risky change (a
+migration, access, data), check as much as needed.
+
 ## Incident log, `docs/incidents/`
 
 When something went wrong and needed a fix (a broken commit in main, a lost
@@ -129,33 +135,52 @@ and `limit` ≤ 20; GitHub lists with `perPage` ≤ 10 and `minimal_output`; no
 for a repository the task needs. Search (`Grep`, partial reads) instead of
 reading large files whole.
 
-**Enforced by hooks:** an Agent call without `model` is blocked; a
-standalone session gets a reminder at ~500k context, and a standalone or
-T3 session after a break over an hour.
+**Merge and force push are enforced.** After "Merge" the app shows
+the user its own permission prompt for the merge call: expected, not an error.
+Declined or not available: stop and tell the user, never merge another way
+(another tool, `git merge` plus push). A force push and deleting the default
+branch are blocked.
 
-**Model by task**. Rule 8 (Projects) / rule 7 (T3) / rule 6 (standalone)
-has the logic: a routine task in one thread on `exec`, real uncertainty in
-one thread on `plan`, only a large task split into a plan thread and an
-exec thread. In Projects, a `Models (nod): plan=…; exec=…; coord=…;
-search=…` line in the project instructions wins: `plan` for brief, plan,
-questions and the subagent review, `exec` for execution and routine
-threads, `search` for search and reading subagents (short names, `fable`
-as `opus`). No line: the table.
-- `opus`: brief, plan and questions of a large task; the subagent review;
-  execution only for tasks with real uncertainty (e.g. image recognition,
-  PDF import, non-trivial canvas geometry).
-- `sonnet`: routine work and executing a written plan (forms, pages,
-  texts, small server code following existing patterns, tests); the
-  project's main session (dispatcher).
-- `haiku`: subagents for search, reading, summaries and mechanical edits.
-- A split task's brief names the execution model. Pass it to the tool that
-  creates the thread; for helper subagents, the Agent tool's `model`.
-- Projects: `start_thread` takes full model IDs (`claude-opus-5-5`,
-  `claude-sonnet-5-5`, `claude-haiku-5-5`), not `opus`/`sonnet`. If it
+**Enforced by hooks:** an Agent call without `model` is blocked; a standalone
+session gets a reminder at ~500k context, and a standalone or T3 session
+after a break over an hour.
+
+**Model by task** (rule 8 Projects, 7 T3, 6 standalone). In Projects, a
+`Models (nod): plan=…; exec=…; coord=…; search=…` line in the project
+instructions wins: `plan` for unclear tasks, briefs and plans of large ones
+and the subagent review, `exec` for code and routine threads, `coord` for
+the coordinator, `search` for reading subagents (short names). No line: the
+table. It follows Anthropic's advice for the 5.6 models (December 2026).
+
+| Model | For |
+|---|---|
+| `opus` | default: features, bug fixes, anything unclear, plans, the subagent review |
+| `sonnet` | small well-scoped tasks with a clear spec, texts, repeated tasks; the main session or coordinator |
+| `haiku` | subagents that search, read files and logs, summarize: work where a mistake is cheap to spot. Never code edits, mechanical ones included |
+| `fable` | leading a large group of agents, days of unattended work, or a task `opus` at `high` failed |
+
+- **One model for plan and code.** Do not plan on `opus` and hand the code
+  to `sonnet` to save money: rework costs more than the difference. A large
+  task may continue in a fresh thread, on the same model. With a `Models
+  (nod):` line a large task runs, code included, on `plan`; `exec` takes the
+  rest.
+- **Effort:** leave the default (`medium`). Pass `low` when the result is
+  checked at a glance, `high` when `medium` fell short. Where: the Agent
+  tool's `effort`, `target.options` of `delegate_task`; for a thread the user
+  picks it in the app. Past `high`, try the stronger model first.
+- **Poor result, in this order:** give the model a way to check itself (a
+  test, a build, a screenshot); one effort level up; a stronger model. If it
+  had everything and tried hard, go straight to the stronger model.
+- Switch models at a natural break (a finished step): the prompt cache
+  belongs to one model.
+- Always pass the Agent tool's `model`, also for `Explore`, `Plan` and
+  `web-fetch`: without it they may inherit an expensive session model.
+- Projects: `start_thread` takes full model IDs (`claude-opus-5-6`,
+  `claude-sonnet-5-6`, `claude-haiku-5-5`), not `opus`/`sonnet`. If it
   refuses, retry with the full ID; never conclude a model is unavailable
   from one refusal. Always pass a model: an omitted one inherits the
   coordinator's. The project's default model for new threads is the `exec`
-  model (set at project setup; Sonnet if no line).
+  model (set at project setup; Opus if no line).
 
 **Other habits.**
 - Waiting for something: end the turn and let the event wake you; never

@@ -11,7 +11,8 @@ mistake as early and as cheaply as possible:
 1. **Plugin hooks** — already on in every project, nothing to set up:
    before `git commit` / `git push` the nod hook blocks conflict
    markers, things that look like keys, shared files in a topic branch,
-   files over 5 MB (`hooks/gates.py`).
+   files over 5 MB (`hooks/gates.py`); a force push is blocked and a merge
+   asks the user (`hooks/irreversible.py`).
 2. **Review**: the "done when" check, plus a subagent for sensitive
    changes (skill `nod:workflow`).
 3. **CI on GitHub** — per project. This skill sets it up.
@@ -44,9 +45,13 @@ for private ones). Questions usually:
 - which checks (one option per sensible set: minimal / recommended / full;
   recommend the set that catches real past mistakes — read
   `docs/incidents/` and the old archive `docs/INCIDENTS.md`, if they exist);
-- should a red check block merging (branch protection — the user changes it
-  in GitHub settings themselves; give them the direct link
-  `https://github.com/<owner>/<repo>/settings/branches`);
+- should a red check block merging. First see if GitHub allows it:
+  `gh api repos/<owner>/<repo>/branches/<default>/protection`. 404 "Branch
+  not protected": available, the user turns it on themselves at
+  `https://github.com/<owner>/<repo>/settings/branches`. 403 "Upgrade to
+  GitHub Pro": a private repository on the free plan can't have it; don't
+  offer it, say that a red check only warns and that agents must not merge
+  on red;
 - for UI projects: screenshots in every PR with UI changes (recommended).
 
 A diagram of the layers helps: four rows, layers 1–2 shared by every

@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """nod.py: command line for decision pages on your nod service
 
-    nod.py publish <data.json> [--id ID]
+    nod.py publish <data.json> [--id ID] [--chat TEXT]
     nod.py answers <id|data.json> [--save-images DIR] [--json]
     nod.py wait    <id|data.json> [--hours 2]
-    nod.py reply   <id|data.json> <note> <text|->
+    nod.py reply   <id|data.json> <chat|note> <text|->
     nod.py list    [--status open|archived|all] [--json]
     nod.py archive <id|data.json>
     nod.py reopen  <id|data.json>
     nod.py delete  <id|data.json>
+    nod.py preferences <project>
     nod.py check
 
 Python 3.9+, standard library only; works on Linux, macOS and Windows
@@ -17,12 +18,13 @@ Python 3.9+, standard library only; works on Linux, macOS and Windows
 Settings: the service address is NOD_URL, else the `nod_url:` line of the user
 profile ~/.config/nod/profile.md (created by the skill `nod:setup`); there is no
 built-in default. The key is read from NOD_KEY,
-else from the file ~/.config/nod/key (Windows: %USERPROFILE%\\.config\\nod\\key).
+else from the file NOD_KEY_FILE, else ~/.config/nod/key (Windows: %USERPROFILE%\\.config\\nod\\key).
+NOD_AGENT names an agent that is not Claude Code (codex): it adapts the hints on waiting.
 The key is never printed. Without a key requests go without the header (a network
 proxy of a cloud environment may add it).
 
 Exit codes: 0 done, 1 error, 2 bad usage / data, 3 `wait` ran out of time,
-4 `wait` got a question in a mini-thread, 5 `wait` got "Show more" on one question.
+4 `wait` got a message in the page chat (or a question in an old mini-thread), 5 `wait` got "Show more" on one question.
 """
 import argparse
 import base64
@@ -33,6 +35,7 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -98,6 +101,8 @@ def host():
 
 
 def key_file():
+    if os.environ.get("NOD_KEY_FILE", "").strip():
+        return pathlib.Path(os.environ["NOD_KEY_FILE"].strip())
     return pathlib.Path.home() / ".config" / "nod" / "key"
 
 
@@ -460,7 +465,7 @@ def _direction(dx, dy):
 def _answer_lines(q, ans):
     """The answer lines of one question, by its format."""
     out = []
-    via = " (accepted with the \"Accept all recommendations\" button)" if ans.get("via") == "accept-all" else ""
+    via = " (accepted with the recommendations button)" if ans.get("via") == "accept-all" else ""
     qtype = q.get("type") or ("multi" if "choices" in ans else "triage" if "items" in ans
                               else "number" if "value" in ans else "text" if "text" in ans
                               else "layout" if "positions" in ans else "choice")
@@ -581,6 +586,14 @@ def render_answers(resp, questions=None, saved=None):
                     out.append("      " + path)
         out.append("")
 
+    chat = resp.get("chat") or []
+    if chat:
+        out.append("Chat on the page (read it before starting work):")
+        out.extend(_chat_lines(chat, saved=saved))
+        if pending_chat(chat):
+            out.append("  UNANSWERED MESSAGE: answer with reply <id> chat")
+        out.append("")
+
     general = answers.get("_general")
     if isinstance(general, dict) and (general.get("note") or general.get("images")):
         out.append("General comment:")
@@ -664,8 +677,69 @@ def _note_line(note):
     return line
 
 
+CHAT_ID = "0" * 12  # reserved note id of the page chat
+
+
+def pending_chat(chat):
+    """Messages of the user in the page chat after the last reply."""
+    out = []
+    for m in chat or []:
+        if isinstance(m, dict):
+            out = out + [m] if m.get("who") == "user" else []
+    return out
+
+
+def _chat_lines(messages, first=None, saved=None):
+    out = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        who = "Claude" if m.get("who") == "claude" else "User"
+        if m.get("change"):
+            who += " (page changed, version %s)" % m["change"].get("version")
+        place = " [about: %s]" % _where(m) if m.get("target") else ""
+        if m.get("label"):
+            place += " [%s]" % LABELS.get(m["label"], m["label"])
+        images = m.get("images") or []
+        if images:
+            place += " [pictures: %d]" % len(images)
+        mark = "  <- new" if first is not None and (m.get("ask") or 0) >= first else ""
+        out.append("  %s%s: %s%s" % (who, place, _indent(m.get("text", ""), "      "), mark))
+        out.extend("      file: " + path for path in (saved or {}).get("chat-" + str(m.get("id")), []))
+    return out
+
+
+def _chat_pictures(page_id, ask):
+    """Saves the pictures of the new chat messages, so the agent sees them at once. A failure never hides the message."""
+    new = [m for m in ask.get("thread") or [] if isinstance(m, dict) and m.get("images")
+           and (m.get("ask") or 0) >= (ask.get("first") or 0)]
+    if not new:
+        return None, []
+    try:
+        saved = save_images({"chat": new}, page_id, tempfile.mkdtemp(prefix="nod-chat-"))
+        return saved, ["", "Open each picture file (Read) before answering, then delete its folder."]
+    except (NodError, OSError) as err:
+        return None, ["", "The pictures did not download (%s). Try: %s answers %s --save-images <folder>" % (
+            err, _self_command(), page_id)]
+
+
+def render_chat(page_id, ask):
+    """New messages in the chat of the page (exit code 4 of `wait`)."""
+    cmd = _self_command()
+    saved, hint = _chat_pictures(page_id, ask)
+    lines = _chat_lines(ask.get("thread"), ask.get("first"), saved) + hint
+    return "\n".join(["CHAT MESSAGE on page %s" % page_id] + lines + [
+        "", "Answer in the page chat, briefly, without a message in the main chat:",
+        '  %s reply %s chat "answer text"' % (cmd, page_id),
+        "If the user asks to change the page (add an option, rewrite a question): edit its data.json and instead of reply run",
+        '  %s publish <data.json> --chat "what changed"' % cmd,
+        "Start no other work because of a message. Then do what the command prints (usually run wait again)."])
+
+
 def render_ask(page_id, ask):
     """What the session sees when the user asks something inside a mini-thread (exit code 4 of `wait`)."""
+    if ask.get("chat"):
+        return render_chat(page_id, ask)
     out = ["QUESTION in a mini-thread (page %s, note %s)" % (page_id, ask.get("note_id")),
            "About: " + _where(ask)]
     if ask.get("label"):
@@ -678,7 +752,7 @@ def render_ask(page_id, ask):
         out.append("  %s: %s%s" % (who, _indent(m.get("text", ""), "      "), mark))
     out += ["", "Answer briefly and to the point, without working on the page and without a message in the main chat:",
             '  %s reply %s %s "answer text"' % (_self_command(), page_id, ask.get("note_id")),
-            "then run again in the background: %s wait %s" % (_self_command(), page_id)]
+            "then do what reply prints (usually run wait again)."]
     return "\n".join(out)
 
 
@@ -688,10 +762,11 @@ def save_images(resp, page_id, folder):
     folder.mkdir(parents=True, exist_ok=True)
     saved = {}
     entries = list((resp.get("answers") or {}).items())
-    for note in resp.get("notes") or []:
+    for note in (resp.get("notes") or []) + (resp.get("chat") or []):
         drawing = (note.get("target") or {}).get("drawing")
         if drawing:
             entries.append(("drawing-" + str(note["id"]), {"images": [drawing]}))
+    entries += [("chat-" + str(m.get("id")), m) for m in resp.get("chat") or [] if m.get("images")]
     for qid, ans in entries:
         if not isinstance(ans, dict):
             continue
@@ -708,7 +783,9 @@ def save_images(resp, page_id, folder):
 
 def reader_query():
     """`&reader=<session>`: the server marks presses as read only for the session that waits on the page."""
-    sid = re.sub(r"[^A-Za-z0-9_.:-]", "", os.environ.get("CLAUDE_CODE_SESSION_ID", ""))[:100]
+    env = os.environ
+    sid = env.get("CLAUDE_CODE_SESSION_ID") or env.get("CODEX_THREAD_ID") or env.get("NOD_AGENT") or ""
+    sid = re.sub(r"[^A-Za-z0-9_.:-]", "", sid)[:100]
     return "&reader=" + sid if sid else ""
 
 
@@ -722,6 +799,10 @@ def fetch_answers(page_id):
 def _self_command():
     exe = "python" if os.name == "nt" else "python3"
     return '%s "%s"' % (exe, pathlib.Path(__file__).resolve())
+
+
+# How an agent waits when it is not Claude Code (NOD_AGENT).
+WAIT_HOW = {"codex": "and poll the command until it ends"}
 
 
 def _plural(n):
@@ -792,8 +873,21 @@ def cmd_publish(args):
     session = thread_session(args, src.resolve().parent, republish=bool(page_id))
     if session:
         body["session"] = session
+    if args.chat is not None:
+        if not page_id:
+            raise NodError("--chat: only for a page that already exists", 2)
+        if not args.chat.strip():
+            raise NodError("--chat: say what changed", 2)
+        body["chat"] = args.chat.strip()
+    if not page_id:
+        body["screen"] = True
     _, resp, _ = api("POST", "/pages", body, timeout=120)
     resp = resp or {}
+    if resp.get("omitted"):
+        print("Omitted (context, not permission): " + json.dumps(resp["omitted"],ensure_ascii=False))
+    if resp.get("no_page"):
+        print("NO_PAGE: no new questions. Do not run wait. Nothing new was approved.")
+        return 0
     new_id = resp.get("id") or page_id
     if new_id:
         try:
@@ -804,12 +898,19 @@ def cmd_publish(args):
     print("id: %s" % new_id)
     print("url: %s" % resp.get("url"))
     print("version: %s" % resp.get("version"))
-    print("Page created." if resp.get("created") else "Page updated (answers kept).")
+    print("Page created." if resp.get("created") else "Page updated (answers to unchanged questions kept).")
     if session and session.get("kind") == "projects":
         n = len([q for q in (data.get("questions") or []) if isinstance(q, dict)])
+        n -= len(resp.get("omitted", []))
         print("For the reply in the thread: Your answer is needed: %s, %d %s, %s" % (
             data.get("title"), n, _plural(n), resp.get("url")))
-    print("Give the user the link in chat, then run in the background (Bash, run_in_background: true, timeout: 7200000):")
+    if args.chat is not None:
+        print("The user sees the change in the page chat, do not send the link. Run again at once %s:" % WAIT_HOW.get(
+            os.environ.get("NOD_AGENT", ""), "in the background (Bash, run_in_background: true, timeout: 7200000)"))
+        print("  %s wait %s" % (_self_command(), new_id))
+        return 0
+    print("Give the user the link in chat, then run %s:" % WAIT_HOW.get(
+        os.environ.get("NOD_AGENT", ""), "in the background (Bash, run_in_background: true, timeout: 7200000)"))
     print("  %s wait %s" % (_self_command(), new_id))
     return 0
 
@@ -827,11 +928,30 @@ def cmd_answers(args):
     return 0
 
 
+def all_answered(resp):
+    """The user pressed "Done" on this version and no question is left: nothing more to wait for."""
+    pressed = resp["submitted"] if "submitted" in resp else [ev for ev in resp.get("done") or [] if not ev.get("again")]
+    return bool(pressed) and bool(resp.get("total")) and resp.get("answered") == resp.get("total")
+
+
+def _next_step(page_id, resp):
+    if all_answered(resp):
+        return "Everything is answered: do not run wait on this page again. New questions come in the chat with you."
+    return "The page still waits for answers. Run again in the background at once: %s wait %s" % (_self_command(), page_id)
+
+
 def _print_done(page_id, data_path, since=None):
     """Reads the answers (marks the done events as read) and prints the report. Returns the exit code:
     0 for "DONE", 5 when the new events are only "Show more" (a new round of one question)."""
     full = fetch_answers(page_id)
     new = (full.get("done") or [])[since:] if since is not None else []
+    if "submitted" in full:
+        new = [ev for ev in new if ev.get("version") == full.get("version")]
+        if not full["submitted"] and not (new and new[-1].get("again")):
+            print("This version is not confirmed yet. Run wait again.", file=sys.stderr)
+            return 3
+        if new and new[-1].get("again"):
+            new = [new[-1]]
     again = [ev for ev in new if ev.get("again")]
     if again and len(again) == len(new):
         print("ANOTHER ROUND")
@@ -845,6 +965,7 @@ def _print_done(page_id, data_path, since=None):
         return 5
     print("DONE")
     print(render_answers(full, local_questions(data_path)))
+    print("\n" + _next_step(page_id, full))
     return 0
 
 
@@ -905,10 +1026,15 @@ def cmd_reply(args):
     text = (text or "").strip()
     if not text:
         raise NodError("Empty answer.")
-    if not re.fullmatch(r"[0-9a-f]{12}", args.note):
+    note = CHAT_ID if args.note == "chat" else args.note
+    if not re.fullmatch(r"[0-9a-f]{12}", note):
         raise NodError("Bad note id: %s (it is printed in the question and in \"answers\")." % args.note)
-    api("POST", "/pages/%s/notes/%s/messages" % (page_id, args.note), {"text": text})
-    print("Answer sent. Run again in the background: %s wait %s" % (_self_command(), page_id))
+    api("POST", "/pages/%s/notes/%s/messages" % (page_id, note), {"text": text})
+    try:
+        state = api("GET", "/pages/%s/answers?peek=1" % page_id)[1] or {}
+    except NodError:
+        state = {}  # the reply is already sent; when in doubt, keep listening
+    print("Answer sent. " + _next_step(page_id, state))
     return 0
 
 
@@ -940,6 +1066,34 @@ def _simple(suffix, text):
     return run
 
 
+def cmd_preferences(args):
+    project = args.project.strip()
+    if not project or len(project) > 250:
+        raise NodError("A project name of up to 250 characters is required", 2)
+    result = api("GET", "/preferences?" + urllib.parse.urlencode({"project":project}))[1]
+    if not result.get("pilot"):
+        print("classic")
+        return 0
+    # Keep agent context small. Never cut a preference in the middle.
+    settings = {k:result[k] for k in ("level","mode","preferences") if result.get(k)}
+    memory = result.get("memory", [])
+    selected = []
+    remaining = 1200
+    for text in memory:
+        if len(text) > remaining:
+            break
+        selected.append(text)
+        remaining -= len(text)
+        if len(selected) == 8:
+            break
+    if selected:
+        settings["memory"] = selected
+    if len(selected) < len(memory):
+        settings["other_preferences"] = len(memory) - len(selected)
+    print(json.dumps(settings,ensure_ascii=False,separators=(",",":")))
+    return 0
+
+
 def cmd_check(args):
     try:
         _, health, _ = api("GET", "/health", timeout=15)
@@ -967,6 +1121,7 @@ def build_parser():
     s = sub.add_parser("publish", help="send a page (or a new version)")
     s.add_argument("data")
     s.add_argument("--id", help="page id (on a repeat publish it is taken from .nod-id)")
+    s.add_argument("--chat", metavar="TEXT", help="say in the page chat what changed in this version")
     s.add_argument("--thread", metavar="URL", help="thread link (https://claude.ai/...); remembered in .nod-thread")
     s.add_argument("--thread-title", metavar="TEXT", help="thread title (optional)")
     s.set_defaults(run=cmd_publish)
@@ -994,6 +1149,9 @@ def build_parser():
         s = sub.add_parser(name, help=helptext)
         s.add_argument("target")
         s.set_defaults(run=_simple(suffix, text))
+    s = sub.add_parser("preferences", help="settings and confirmed memory of a project")
+    s.add_argument("project")
+    s.set_defaults(run=cmd_preferences)
     s = sub.add_parser("check", help="check the service and the key")
     s.set_defaults(run=cmd_check)
     return p
