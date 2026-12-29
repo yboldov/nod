@@ -223,7 +223,7 @@ def run(url, folder, env):
         touch.context.close()
 
         # an old discussion inside a note (before the chat) still opens and goes on
-        old = page.request.post(f"{url}/api/pages/{pid}/notes", data={"target": {"kind": "text", "block": "q:price", "quote": "Robux"},
+        old = page.request.post(f"{url}/api/pages/{pid}/notes", data={"target": {"kind": "text", "block": "q:price", "quote": "euros"},
                                                                       "label": None, "text": "old question", "ask": True}).json()
         cli("reply", pid, old["id"], "old answer")
         page.reload()
