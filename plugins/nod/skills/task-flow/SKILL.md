@@ -26,8 +26,8 @@ child tasks inside the thread, never to a new thread unasked.
 - **Normal task:** a brief (in the thread reply, or on the nod page together
   with the questions), then work, then verification.
 - **Large task** (several days, many unknowns, or answers would reshape the
-  work): brief and questions first, then a plan file; in Projects a separate
-  exec thread carries it out (rule 8). When unsure, treat it as large.
+  work): brief and questions first, then a plan file, carried out on the
+  same model. When unsure, treat it as large.
 - **Standalone stops** for the user before work: one for a task with
   questions (the page carries brief, questions and mockups), two for a
   large one (brief and questions; after the answers the plan on the same
@@ -56,8 +56,8 @@ Short, in the user's language; on a decision page it is the first block
 - **Files** — files and folders the task will probably touch (new ones too;
   globs are fine), for `kit-overlap` (skill `nod:parallel-work`). If unknown
   until the answers, fill them in before code starts.
-- **Execution model** — only for a split task: the model that executes the
-  plan (skill `nod:workflow`, "Model by task").
+- **Execution model** — only when it is not the default one, with the
+  reason (skill `nod:workflow`, "Model by task").
 - **Assumptions** — things decided without asking because they don't change
   the result much. The user corrects them with a note on the brief; silence
   means accepted. Before work, read the page's notes (`nod.py answers`).
@@ -68,9 +68,9 @@ assumption.
 
 ## The plan file
 
-Only for a large or split task, or work that will outlive the context. In
+Only for a large task, or work that will outlive the context. In
 English (for agents); it survives context compaction, so re-read it when
-resuming. In Projects a split task's plan lives in the project files
+resuming. In Projects the plan lives in the project files
 (`/mnt/project-files/plans/<topic>.md`); otherwise `docs/plans/<topic>.md`
 in the topic branch, removed in the last commit before the PR (the PR
 description keeps the verification table).
@@ -130,6 +130,8 @@ evidence. In the final step report (in the user's language), a table:
   screenshots go on the decision page), measured numbers.
 - An item that wasn't checked is marked so, with the reason — never
   reported as done.
+- Enough is enough: how much to check is in `nod:workflow`, "How much to
+  check".
 - Run the app or page as a user would (skill `run` or Playwright) when the
   task changes behaviour a user sees.
 - This is the review; a subagent review is added only for sensitive changes

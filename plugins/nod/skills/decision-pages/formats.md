@@ -110,7 +110,7 @@ and start `wait` again. The other questions keep waiting for "Done".
  "draft": "Wash muddy pigs, cows and sheep on your own farm! …"}
 ```
 Up to 20 000 characters. The page shows the draft in a field and a tab
-"What changed" with the difference. "Accept all recommendations" and "Keep as is" take the
+"What changed" with the difference. The recommendations button and "Keep as is" take the
 draft unchanged. Answer: `text`; `nod.py answers` prints each edit ("old"
 → "new", added, removed) and the final text. Learn from the edits: they
 show what the user did not like, and apply that to similar texts.

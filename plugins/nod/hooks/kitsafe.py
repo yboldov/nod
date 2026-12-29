@@ -1,4 +1,4 @@
-"""Shared by the draft-autosave and sync-report hooks: which repositories a
+"""Shared by the hooks (mostly sync_report.py): which repositories a
 hook may work on, how git is run there, and the per-session state files.
 
 The hooks run by themselves, so they are stricter than a command typed on
@@ -222,16 +222,6 @@ def refusal(root):
     except (OSError, GitError):
         return "owner"
     return None
-
-
-def local_remote(root, url):
-    """The folder a remote address points to on this machine, or None for a
-    network address (https://..., ssh://..., user@host:path)."""
-    if url.lower().startswith("file://"):
-        url = url[len("file://"):]
-    elif "://" in url or (re.match(r"[^/\\]{2,}:", url) is not None):
-        return None
-    return os.path.join(root, os.path.expanduser(url))
 
 
 # --- per-session state files in the temp folder --------------------------

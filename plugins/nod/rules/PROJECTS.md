@@ -32,30 +32,27 @@ parts of skills `nod:workflow` and `nod:decision-pages`.
    to allow the host (rule 5), ask by card meanwhile.
 7. Coordinator: the dispatcher. Sole writer of `docs/ROADMAP.md` (small
    commits to the default branch), sorts ideas, starts a thread per topic
-   with a brief naming the model and the files ("Files"), at most 3
-   code-writing threads at once (`kit-overlap` first for two), relays
-   requests (rule 5), builds the digest, sets up a new project once
-   (`projects.md`). A thread: one topic, own branch, checklist and PR;
-   other topics go to the coordinator.
-8. Model by task: the project's `Models (nod):` line wins, this is the
-   fallback. A routine task runs in one thread on the exec model
-   (`sonnet`); one with real uncertainty (design, unclear cause) in one
-   thread on the plan model (`opus`). Only a large task (several days, many
-   unknowns, or answers would reshape the work) is split: a plan-model
-   thread writes brief, questions and plan file; an exec-model thread
-   carries it out. A thread may propose a model switch; switch only after
-   the user's yes. `start_thread` takes full IDs (`claude-opus-5-5`,
-   `claude-sonnet-5-5`, `claude-haiku-5-5`); on refusal retry with the
-   full ID. Always pass one.
+   with a brief naming the model and the files ("Files"), at most 3 code-writing
+   threads at once (`kit-overlap` first for two), relays requests (rule 5),
+   builds the digest, sets up a new project once (`projects.md`). A thread:
+   one topic, own branch, checklist and PR; other topics go to the coordinator.
+8. Model by task: the project's `Models (nod):` line wins; without it plan
+   and exec are `opus`, coord `sonnet`, search `haiku`. Code and routine
+   threads on exec, unclear tasks on plan, search subagents never edit. A
+   large task gets a plan file and runs, code included, on plan. Effort
+   stays `medium`. Poor result: a way to check itself, then one effort level
+   up, then a stronger model; switch a thread's model only after the user's yes.
+   `start_thread` takes full IDs (`claude-opus-5-6`, `claude-sonnet-5-6`,
+   `claude-haiku-5-5`); on refusal retry with the full ID. Always pass one.
 9. Task: brief with the goal, "Out of scope" and "done when"; ask only
-   real questions; then work toward the goal in the order that fits;
-   finish with evidence per "done when". A plan file only for a split task.
+   real questions; then work toward the goal in the order that fits; finish
+   with evidence per "done when". A plan file only for a large task.
    UI: mockup on a nod page first. Skill `nod:task-flow`.
-10. Review: checking every "done when" item and re-reading your own diff
-    is the review ("checked myself"). A subagent review (medium, plan
-    model, once per diff) only when the change touches access, keys,
-    login, server settings, the kit's hooks and gates, or deletes data;
-    fix what it finds.
+10. Review: checking every "done when" item and re-reading your own
+    diff is the review ("checked myself"). Tests for what changed once, the
+    full suite once at the end. A subagent review (medium,
+    plan model, once per diff) only when it touches access, keys, login, server settings, the hooks, or
+    deletes data; fix what it finds.
 11. PR: when the branch is verified (and reviewed, when rule 10 asks), the
     thread opens its PR itself, watches it and fixes checks, then asks on a
     decision card "Merge PR #N?" ("Merge" / "Not now"). Merge only after
@@ -76,8 +73,8 @@ parts of skills `nod:workflow` and `nod:decision-pages`.
     few tool calls you do yourself. Parallel threads: skill
     `nod:parallel-work`.
 15. Gates: hooks block conflict markers, keys, shared files in a topic
-    branch and files over 5 MB. Fix the cause; never bypass (`KIT_ALLOW=`)
-    without the user's OK.
+    branch, files over 5 MB, force push; a merge also asks the user.
+    Fix the cause; never bypass (`KIT_ALLOW=`) without the user's OK.
 16. Artifact comments or "Done": the full result goes in your thread reply.
 17. Not in Projects: sessions made by another session, messages to a main
     session, PR buttons in a main session, the project copy of the skills,

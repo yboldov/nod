@@ -18,7 +18,9 @@ used.
    `nod.py publish`. It gets a link and posts it in chat.
 2. The agent starts `nod.py wait` in the background. When "Done"
    is pressed, the session wakes up by itself.
-3. The agent reads the answers with `nod.py answers` and starts work.
+3. The agent reads the answers with `nod.py answers` and starts work. If
+   every question is answered it stops waiting; if some are left open, it
+   waits again at once.
 4. There is always a fallback: write "answered" in chat, and
    the agent reads the answers itself.
 
@@ -45,8 +47,9 @@ visible; without a key no page can be created.
 - Pick an option, including by picture (an option can carry its own image).
 - Leave a note at a place: select text or pin a spot on a picture and label
   it "remove", "unclear" or "good". The agent reads notes before starting.
-- "Accept all recommendations": one button picks the recommended option
-  wherever there is no answer. It does not press "Done".
+- Accept the recommendations: one button picks the recommended option
+  wherever there is no answer. It does not send the answers and, in the new
+  editor, skips questions with serious consequences.
 - See what changed in a new version: one banner on top lists the changes
   with a link to the previous version; the text itself has no marks, and the
   banner disappears on the next visit.
@@ -77,13 +80,39 @@ Besides picking one of 2–4 options, a question can be:
   (`nod.py wait` exits with code 5) while the other questions keep waiting
   for "Done".
 
-"Accept all recommendations" works in every format. The agent picks the
+Accepting the recommendations works in every format. The agent picks the
 format from a table in the skill; fields and examples are in
 `plugins/nod/skills/decision-pages/formats.md`.
 
-## Mini-threads in notes
+## The page chat
 
-Next to "Save", a note has "Ask". The question becomes a mini-thread: the
+Pages in the new editor (`new-editor.md`) have a chat with the agent, one
+conversation per page. On a screen 1100 pixels or wider it is open on the
+right and can be collapsed; on a narrower one the "Chat" button opens it, on
+a phone it takes the whole screen.
+
+- **A question about a place.** Select text or mark a spot on a picture and
+  press "Ask": the question goes to the chat with the quote. "Save" still
+  leaves an ordinary note.
+- **The agent changes the page on request.** `nod.py publish data.json --chat
+  "what changed"`: the open page updates without reloading; answers to
+  unchanged questions stay, a changed question is asked again.
+- **Sending.** On a computer Enter sends and Shift+Enter starts a new line.
+  On a phone or tablet Enter starts a new line and the button sends.
+- **Pictures.** Up to 5 per message: paste, the "+" button or drag and drop.
+  `wait` downloads the pictures of new messages and prints their paths.
+- **Status.** Waiting for the agent, thinking, answered. If nobody listens for
+  90 seconds, the page says so and keeps the message.
+- **The end.** Once everything is answered and sent, the chat closes and
+  points to where the agent works. An archived page keeps it readable.
+
+Inside: messages live in the page's `chat.json`; `wait` exits with code 4 and
+returns all new messages with up to 20 last ones for context. Limits: 500
+messages, 5000 characters each. Browser test: `tests/e2e/chat.py`.
+
+## Mini-threads in notes (classic editor and older pages)
+
+In the classic editor "Ask" in a note starts a mini-thread: the
 same background `nod.py wait` that waits for "Done" exits with code 4 and
 prints the question with its quote; the session answers with
 `nod.py reply <id> <note-id> "text"` and starts `wait` again. The page gets
@@ -122,6 +151,14 @@ questions, link".
 The digest and prototypes are still published as claude.ai artifacts. For
 them the old rule holds: the agent writes its answer to "Done" or a
 comment in full in the session, not only in the page's comment thread.
+
+## Limited keys
+
+`NOD_LIMITED_KEYS="helper=/secrets/helper-key"` on the server gives an agent
+its own key that sees and changes only the pages it published. Any other page
+looks missing to it, and project memory is not shown. `NOD_KEY_FILE` tells
+`nod.py` where its key is; `NOD_AGENT` adapts the waiting hint to an agent
+that is not Claude Code (`codex`).
 
 ## Where it lives
 

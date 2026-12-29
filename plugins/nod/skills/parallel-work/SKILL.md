@@ -92,7 +92,7 @@ is about order and who fixes what.
    git pull before the next push".
 4. **Integration branch, only when two ready branches conflict with each
    other:** `claude/integrate-<topics>` from the default branch, merge them
-   one by one, resolve each conflict once (main session, or one `sonnet`
+   one by one, resolve each conflict once (main session, or one `opus`
    thread if large), run the checks, then the PR buttons for it (it replaces the separate PRs, so "Merge" is
    asked once more); tell those threads to stop pushing; after it merges,
    close the separate PRs with a link. Never bounce conflicts back

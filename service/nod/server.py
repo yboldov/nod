@@ -4,7 +4,8 @@
 Stores pages an AI agent publishes, the owner's answers, notes and screenshots. Agents use /api/agent/*
 with a bearer key; the browser UI sits behind a forward-auth proxy that sets X-User.
 
-Standard library only. Env: NOD_DATA, NOD_USERS (default "owner"), NOD_ORIGIN, NOD_KEY_FILE, NOD_PUBLIC_URL.
+Standard library only. Env: NOD_DATA, NOD_USERS (default "owner"), NOD_ORIGIN, NOD_KEY_FILE, NOD_PUBLIC_URL,
+NOD_LIMITED_KEYS ("helper=/secrets/helper-key,…": agents that see and change only the pages they published).
 Run: python3 server.py --host 0.0.0.0 --port 8791 [--trust-proxy] [--dev]
 """
 from __future__ import annotations
@@ -15,6 +16,8 @@ import binascii
 import hashlib
 import hmac
 import json
+import io
+import zipfile
 import os
 import re
 import secrets
@@ -36,6 +39,11 @@ QID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 UID_RE = re.compile(r"[0-9a-f]{32}")
 NID_RE = re.compile(r"[0-9a-f]{12}")
 THREAD_MAX = 40  # messages in one mini-thread
+CHAT_ID = "0" * 12  # the page chat answers to this reserved note id, so an older nod.py can reply to it too
+CHAT_MAX = 500  # messages in the chat of one page
+CHAT_CONTEXT = 20  # how many last messages a waiting session gets with a new one
+CHAT_IMAGES = 5  # pictures in one chat message
+NO_CHAT = "This page is in the classic editor and has no chat: publish without --chat and send the link"
 MSG_MAX = 5000
 LISTEN_TTL = 90.0  # a session that waits on a page polls at least every ~50 s
 SEGMENT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
@@ -177,6 +185,84 @@ class Page:
         self.deleted = False
 
 
+MATERIAL_IMPACT = {"cost", "security", "privacy", "loss", "tokens", "architecture", "reliability", "lock_in", "risk"}
+
+
+def needs_review(q):
+    return q.get("risk", "routine") != "routine" or any(
+        MATERIAL_IMPACT.intersection(o.get("impact", {})) for o in q.get("options", []))
+
+
+def validate_extras(q, bad):
+    def short(value, limit=500):
+        return isinstance(value, str) and 0 < len(value.strip()) and len(value) <= limit
+
+    def fields(data, keys):
+        return isinstance(data, dict) and data and all(k in keys and short(v) for k, v in data.items())
+
+    if "explanations" in q and not fields(q["explanations"], {"beginner", "builder", "expert"}):
+        bad("Invalid explanation levels")
+    if "duplicate_of" in q and not short(q["duplicate_of"], 100):
+        bad("Invalid duplicate reference")
+    if "compare_agent_time" in q and not isinstance(q["compare_agent_time"], bool):
+        bad("compare_agent_time must be boolean")
+    if "always_ask" in q and not isinstance(q["always_ask"], bool):
+        bad("always_ask must be boolean")
+    for option in q.get("options", []):
+        if "impact" in option and not fields(option["impact"], MATERIAL_IMPACT | {"time", "agent_time", "users", "maintenance"}):
+            bad("Invalid impact fields")
+        if "prototype" not in option:
+            continue
+        screens = option["prototype"]
+        if not isinstance(screens, list) or not 1 <= len(screens) <= 12:
+            bad("A prototype needs 1 to 12 screens")
+        for screen in screens:
+            if (not isinstance(screen, dict) or set(screen) - {"title", "body", "actions"}
+                    or not short(screen.get("title"), 100) or not short(screen.get("body", "-"))
+                    or not isinstance(screen.get("actions", []), list) or len(screen.get("actions", [])) > 12):
+                bad("Invalid prototype screen")
+            for action in screen.get("actions", []):
+                if (not isinstance(action, dict) or set(action) != {"label", "to"}
+                        or not short(action["label"], 80) or type(action["to"]) is not int
+                        or not 0 <= action["to"] < len(screens)):
+                    bad("Prototype buttons must point to a screen in this option")
+
+
+def references_changed_asset(node, changed):
+    if isinstance(node, dict):
+        return any((key in {"image", "src", "audio", "video"} and isinstance(value, str) and value in changed)
+                   or references_changed_asset(value, changed) for key, value in node.items())
+    if isinstance(node, list):
+        return any(references_changed_asset(item, changed) for item in node)
+    return False
+
+
+def decision_key(q, data):
+    # Question identity and page context both matter, even with identical labels.
+    content = [{k: v for k, v in data.items() if k not in ("questions", "skipped")}, q]
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+def memorable(q):
+    options = q.get("options", [])
+    return (q.get("risk") == "routine" and not needs_review(q) and q.get("type", "choice") == "choice"
+            and 0 < len(q["title"]) <= 400 and len(options) >= 2
+            and len({o["label"] for o in options}) == len(options)
+            and all(o["label"].strip() and "input" not in o for o in options))
+
+
+def repeatable(q):
+    return (memorable(q) and not any(q.get(k) for k in ("images", "media", "again", "always_ask"))
+            and all(o.get("reversible") is True and not any(o.get(k) for k in ("image", "audio", "video"))
+                    for o in q["options"]))
+
+
+def batch_safe(q: dict) -> bool:
+    return not needs_review(q) and all(
+        o.get("reversible", True) and "input" not in o
+        for o in q.get("options", []) if o.get("recommended"))
+
+
 class Store:
     def __init__(self, root: Path, public_url: str, owner: str = "owner"):
         self.root = Path(root)
@@ -185,7 +271,128 @@ class Store:
         self.stopping = threading.Event()
         self._pages: dict[str, Page] = {}
         self._glock = threading.Lock()
+        self.settings_lock = threading.Lock()
+        self.pilot = False  # embedded legacy users opt in, server.py enables the new editor
         (self.root / "pages").mkdir(parents=True, exist_ok=True)
+
+    def enabled(self):
+        return self.pilot and read_json(self.root / "editor.json", {}).get("enabled", True)
+
+    def modern(self, pid):
+        return bool(self._meta(pid).get("decisions"))
+
+    def preferences(self, project: str, values: Any = None) -> dict:
+        if not isinstance(project, str) or len(project) > 250:
+            raise HttpError(400, "Invalid project")
+        with self.settings_lock:
+            path = self.root / "preferences.json"
+            all_prefs = read_json(path, {})
+            default = {"mode": "balanced", "preferences": "", "theme": "auto", "level": "beginner"}
+            prefs = {**default, **all_prefs.get("", {}), **all_prefs.get(project.strip(), {})}
+            if values is not None:
+                if not isinstance(values, dict):
+                    raise HttpError(400, "Expected settings")
+                prefs.update({k: values[k] for k in default if k in values})
+                if (prefs["mode"] not in ("autonomous", "balanced", "detailed")
+                        or prefs["level"] not in ("beginner", "builder", "expert")
+                        or prefs["theme"] not in ("light", "dark", "auto")
+                        or not isinstance(prefs["preferences"], str) or len(prefs["preferences"]) > 3000):
+                    raise HttpError(400, "Invalid preferences")
+                all_prefs[project.strip()] = dict(prefs)
+                if project.strip():
+                    all_prefs[project.strip()].pop("theme", None)
+                write_json(path, all_prefs)
+            return prefs
+
+    def memory(self, change=None):
+        """Browser-only management. Agents receive just the approved text for their project."""
+        with self.settings_lock:
+            path = self.root / "memory.json"
+            rows = read_json(path, [])
+            if change is None:
+                return rows
+            if not isinstance(change, dict):
+                raise HttpError(400, "Invalid memory change")
+            row = next((r for r in rows if r["id"] == change.get("id")), None)
+            if not row or row["revision"] != change.get("revision"):
+                raise HttpError(409, "Memory changed on another device. Reopen settings.")
+            action = change.get("action")
+            if action == "delete":
+                rows.remove(row)
+            elif action in ("approve", "pause", "edit"):
+                if action == "edit":
+                    text = change.get("text")
+                    if not isinstance(text, str) or not 1 <= len(text.strip()) <= 1000:
+                        raise HttpError(400, "Enter a preference of up to 1000 characters")
+                    row["text"] = text.strip()
+                    row["match"] = False
+                elif action == "approve":
+                    for old in rows:
+                        if old["project"] == row["project"] and old["key"] == row["key"] and old["status"] == "active":
+                            old["status"] = "paused"
+                            old["revision"] += 1
+                    row["status"] = "active"
+                elif row["status"] == "active":
+                    row["status"] = "paused"
+                else:
+                    raise HttpError(400, "Only active preferences can be paused")
+                row["revision"] += 1
+            else:
+                raise HttpError(400, "Invalid action")
+            write_json(path, rows)
+            return rows
+
+    def suggest(self, pid, meta, data, answers):
+        project = meta.get("project")
+        if not project or meta.get("demo") or len(project) > 250:
+            return
+        with self.settings_lock:
+            path = self.root / "memory.json"
+            rows = read_json(path, [])
+            for q in data["questions"]:
+                a = answers.get(q["id"], {})
+                if not memorable(q) or any(a.get(k) for k in ("via", "custom", "images", "inputs", "note")):
+                    continue
+                choice = a.get("choice")
+                if not any(o["label"] == choice and o.get("reversible") is True for o in q["options"]):
+                    continue
+                key = decision_key(q, data)
+                same = [r for r in rows if r["project"] == project and r["key"] == key]
+                if any(r["choice"] == choice for r in same) or len(rows) >= 500:
+                    continue
+                rows.insert(0, dict(id=secrets.token_hex(16), revision=1, key=key, project=project,
+                                    page=pid, status="pending", choice=choice, at=now_iso(),
+                                    text=q["title"] + " → " + choice, match=repeatable(q)))
+            if rows:
+                write_json(path, rows)
+
+    def screen(self, data):
+        """Screen new pages only. Results are guidance, never fabricated submissions."""
+        project = page_project(data)
+        if not project or self.preferences(project)["mode"] == "detailed":
+            return []
+        known = {r["key"]: r for r in self.memory() if r["project"] == project
+                 and r["status"] == "active" and r["match"]}
+        seen, kept, omitted, skipped = {}, [], [], []
+        for q in data["questions"]:
+            if not repeatable(q):
+                kept.append(q)
+                continue
+            key = decision_key(q, data)
+            original = q.get("duplicate_of")
+            if key in known:
+                omitted.append(dict(id=q["id"], preference=known[key]["text"]))
+            elif original in seen and seen[original] == {**{k:v for k,v in q.items() if k != "duplicate_of"}, "id": original}:
+                omitted.append(dict(id=q["id"], duplicate_of=original))
+            else:
+                kept.append(q)
+                seen[q["id"]] = q
+                continue
+            skipped.append(q)
+        if skipped:
+            data["skipped"] = skipped
+        data["questions"] = kept
+        return omitted
 
     # ----- paths / registry -----
     def pdir(self, pid: str) -> Path:
@@ -245,9 +452,13 @@ class Store:
     def _row(self, pid: str, meta: dict) -> dict:
         answered, total = self._counts(pid, meta)
         done = read_json(self.pdir(pid) / "done.json", [])
-        return {"id": pid, "url": self.url(pid), "title": meta["title"], "project": meta.get("project", ""),
+        last = next((e for e in reversed(done) if not e.get("again") and e["version"] == meta["version"]), None)
+        current = bool(last and last.get("sequence", 0) == meta.get("sequence", 0))
+        delivery = "draft" if not current else "received" if meta.get("done_read", 0) >= last.get("ordinal", len(done)) else "sent"
+        return {"decisions": bool(meta.get("decisions")), "delivery": delivery, "listening": self._listening(meta), "demo": meta.get("demo", False),
+                "id": pid, "url": self.url(pid), "title": meta["title"], "project": meta.get("project", ""),
                 "status": meta["status"], "version": meta["version"], "answered": answered, "total": total,
-                "updated": meta["updated"], "done_at": done[-1]["at"] if done else None,
+                "updated": meta["updated"], "done_at": last["at"] if current else None,
                 "thread_url": (meta.get("session") or {}).get("url")}
 
     def _manifest(self, pid: str, n: int) -> dict[str, str]:
@@ -291,7 +502,14 @@ class Store:
             if not isinstance(opts, list) or not all(isinstance(o, dict) and isinstance(o.get("label"), str)
                                                      for o in opts):
                 bad(f"Bad options in question {qid}")
+            if qid in ("__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"):
+                bad("Question id is not allowed")
+            if q.get("risk", "routine") not in ("routine", "cost", "access", "privacy", "destructive"):
+                bad("Unknown risk type")
+            validate_extras(q, bad)
             for o in opts:
+                if any(not isinstance(o.get(k, ""), str) for k in ("why","tradeoff")) or not isinstance(o.get("reversible",True),bool):
+                    bad("Check the impact description")
                 img = o.get("image")
                 if img and (not isinstance(img, str) or img not in assets
                             or not (asset_type(img) or "").startswith("image/")):
@@ -428,7 +646,7 @@ class Store:
         return out
 
     # ----- agent operations -----
-    def publish(self, body: Any) -> dict:
+    def publish(self, body: Any, agent: str | None = None) -> dict:
         if not isinstance(body, dict):
             raise HttpError(400, "The request body must be an object")
         data = body.get("data")
@@ -446,6 +664,9 @@ class Store:
         new_assets = self._decode_images(body.get("images"))
         if not isinstance(data, dict):
             raise HttpError(400, "No data")
+        change = body.get("chat")
+        if change is not None and (not isinstance(change, str) or not change.strip() or len(change) > MSG_MAX):
+            raise HttpError(400, "Bad chat field")
         if pid is None:
             project = page_project(data)
             base = slugify(f"{project} {data.get('title', '')}") or "page"
@@ -464,6 +685,13 @@ class Store:
                 d = self.pdir(pid)
                 meta = read_json(d / "meta.json")
                 created = meta is None
+                if agent and body.get("id") is not None and (created or meta.get("agent") != agent):
+                    if created:
+                        with self._glock:
+                            self._pages.pop(pid, None)
+                    raise HttpError(404, "Page not found")
+                if change and not created and not meta.get("decisions"):
+                    raise HttpError(409, NO_CHAT)
                 manifest = {} if created else self._manifest(pid, meta["version"])
                 self._validate(data, set(manifest) | set(new_assets))
                 for name, raw in new_assets.items():
@@ -477,6 +705,26 @@ class Store:
                     meta = {"id": pid, "title": data["title"], "project": project, "owner": self.owner,
                             "created": now, "updated": now, "status": "open", "version": 0, "seen_version": None,
                             "session": None, "done_read": 0}
+                    meta["decisions"] = self.enabled()
+                    if agent:
+                        meta["agent"] = agent
+                elif meta.get("decisions"):
+                    previous = self._data(pid, meta["version"])
+                    old = {q["id"]: q for q in previous["questions"]}
+                    old_manifest = self._manifest(pid, meta["version"])
+                    changed_assets = {k for k in new_assets if old_manifest.get(k) != manifest[k]}
+                    answers = read_json(d / "answers.json", {})
+                    write_json(d / "versions" / f"{meta['version']}.answers.json", answers)
+                    keep = {"_general"}
+                    for q in data["questions"]:
+                        if old.get(q["id"]) == q and not references_changed_asset(q, changed_assets):
+                            keep.add(q["id"])
+                    meta["recheck"] = sorted(set(answers) - keep)
+                    retained = {k: a for k, a in answers.items() if k in keep}
+                if body.get("_screened"):
+                    meta["screened"] = body["_screened"]
+                else:
+                    meta.pop("screened", None)
                 meta["version"] += 1
                 meta["title"] = data["title"]
                 if page_project(data):
@@ -487,6 +735,16 @@ class Store:
                     meta["session"] = {k: session.get(k) for k in ("id", "title", "kind", "url")}
                 write_json(d / "versions" / f"{meta['version']}.assets.json", manifest)
                 write_json(d / "versions" / f"{meta['version']}.json", data)
+                if not created and meta.get("decisions"):
+                    write_json(d / "answers.json", retained)
+                    meta["rev"] = meta.get("rev", 0) + 1  # an open page learns about the new version at once
+                    if change:
+                        ids = [q["id"] for q in data["questions"]
+                               if old.get(q["id"]) != q or references_changed_asset(q, changed_assets)]
+                        chat = read_json(d / "chat.json", [])
+                        chat.append({"id": secrets.token_hex(4), "who": "claude", "text": change.strip(), "at": now,
+                                     "change": {"version": meta["version"], "questions": ids}})
+                        write_json(d / "chat.json", chat)
                 self._save_meta(pid, meta)
                 page.cond.notify_all()
             break
@@ -561,6 +819,21 @@ class Store:
                 self._save_meta(pid, meta)
             if not peek and not foreign:
                 self._claim_asks(pid, meta)
+            if meta.get("decisions"):
+                latest = next((e for e in reversed(done) if e["version"] == meta["version"] and not e.get("again")), None)
+                submitted = read_json(d / "submitted.json", {})
+                visible = submitted.get("answers", {}) if latest and submitted.get("version") == meta["version"] else {}
+                if done and done[-1].get("again") and done[-1]["version"] == meta["version"]:
+                    qid = done[-1]["again"]
+                    visible = {qid: done[-1].get("feedback", {})}
+                    latest = None
+                answered = latest["answered"] if latest else 0
+                return {"submitted": bool(latest), "done_read": meta.get("done_read", 0), "asks": meta.get("asks", 0), "asks_read": meta.get("asks_read", 0),
+                        "id": pid, "url": self.url(pid), "title": meta["title"], "status": meta["status"],
+                        "version": meta["version"], "total": total, "answered": answered,
+                        "questions": [self._q_summary(q) for q in self._data(pid, meta["version"]).get("questions", [])],
+                        "answers": visible, "notes": read_json(d / "notes.json", []), "chat": read_json(d / "chat.json", []),
+                        "done": done}
             return {"done_read": meta.get("done_read", 0), "asks": meta.get("asks", 0), "asks_read": meta.get("asks_read", 0),
                     "id": pid, "url": self.url(pid), "title": meta["title"], "status": meta["status"],
                     "version": meta["version"], "total": total, "answered": answered,
@@ -597,6 +870,12 @@ class Store:
     def delete(self, pid: str) -> dict:
         page = self.page(pid)
         with page.cond:
+            with self.settings_lock:
+                path = self.root / "memory.json"
+                rows = read_json(path, [])
+                kept = [r for r in rows if r["page"] != pid or r["status"] != "pending"]
+                if len(kept) != len(rows):
+                    write_json(path, kept)
             shutil.rmtree(self.pdir(pid), ignore_errors=True)
             page.deleted = True
             page.cond.notify_all()
@@ -614,6 +893,12 @@ class Store:
                 if isinstance(m, dict) and isinstance(m.get("ask"), int) and m["ask"] > after:
                     out.append({"seq": m["ask"], "note_id": note.get("id"), "target": note.get("target"),
                                 "label": note.get("label"), "text": note.get("text", ""), "thread": thread})
+        chat = read_json(self.pdir(pid) / "chat.json", [])
+        new = [m for m in chat if m.get("ask", 0) > after]
+        if new:  # one entry for all new messages of the page chat; `first` marks where they begin
+            at = min(chat.index(new[0]), max(0, len(chat) - CHAT_CONTEXT))
+            out.append({"seq": new[-1]["ask"], "first": new[0]["ask"], "note_id": CHAT_ID, "chat": True,
+                        "target": new[-1].get("target"), "label": None, "text": "", "thread": chat[at:]})
         out.sort(key=lambda a: a["seq"])
         return out
 
@@ -630,6 +915,12 @@ class Store:
                 if isinstance(m.get("ask"), int) and m["ask"] > meta.get("asks_read", 0) and not m.get("claimed_at"):
                     m["claimed_at"] = stamp
         write_json(d / "notes.json", notes)
+        chat = read_json(d / "chat.json", [])
+        new = [m for m in chat if m.get("ask", 0) > meta.get("asks_read", 0)]
+        for m in new:
+            m.setdefault("claimed_at", stamp)
+        if new:
+            write_json(d / "chat.json", chat)
         meta["asks_read"] = total
         meta["rev"] = meta.get("rev", 0) + 1
         self._save_meta(pid, meta)
@@ -676,9 +967,11 @@ class Store:
                 rev = meta.get("rev", 0)
                 left = end - time.monotonic()
                 if rev != since or left <= 0 or self.stopping.is_set():
-                    out: dict[str, Any] = {"rev": rev, "listening": self._listening(meta)}
+                    out: dict[str, Any] = {"rev": rev, "listening": self._listening(meta),
+                                           "version": meta["version"]}
                     if rev != since:
                         out["notes"] = read_json(self.pdir(pid) / "notes.json", [])
+                        out["chat"] = read_json(self.pdir(pid) / "chat.json", [])
                     return out
                 page.cond.wait(min(left, 0.5))
 
@@ -724,6 +1017,14 @@ class Store:
             listening = self._listening(meta)
             meta = {k: v for k, v in meta.items() if k not in ("reader", "reader_at", "listen_at")}
             meta["listening"] = listening
+            if meta.get("decisions"):
+                source = d / "answers.json" if n == meta["version"] else d / "versions" / f"{n}.answers.json"
+                project = meta.get("project", "")
+                level = self.preferences(project if len(project) <= 250 else "")["level"]
+                return {"level": level, "meta": meta, "data": data, "prev": prev, "answers": read_json(source, {}),
+                        "notes": read_json(d / "notes.json", []), "done": read_json(d / "done.json", []),
+                        "chat": read_json(d / "chat.json", []),
+                        "readonly": meta["status"] == "archived" or n != meta["version"]}
             return {"meta": meta, "data": data, "prev": prev, "answers": read_json(d / "answers.json", {}),
                     "notes": read_json(d / "notes.json", []), "done": read_json(d / "done.json", []),
                     "readonly": meta["status"] == "archived" or n != meta["version"]}
@@ -733,6 +1034,8 @@ class Store:
             raise HttpError(400, "The request body must be an object")
         page = self.page(pid)
         with page.cond:
+            if self.modern(pid):
+                return self._pilot_put_answer(page, pid, qid, body)
             meta = self._meta(pid)
             self._writable(meta)
             if qid != "_general" and qid not in self._qids(self._data(pid, meta["version"])):
@@ -764,6 +1067,54 @@ class Store:
             write_json(d / "answers.json", answers)
             self._touch(pid, meta)
             return ans
+
+    def _pilot_put_answer(self, page: Page, pid: str, qid: str, body: Any) -> dict:
+        """Caller holds the page lock and has checked the editor version."""
+        meta = self._meta(pid)
+        self._writable(meta)
+        if body.get("version", meta["version"]) != meta["version"]:
+            raise HttpError(409, "Page updated")
+        if qid != "_general" and qid not in self._qids(self._data(pid, meta["version"])):
+            raise HttpError(404, "No such question")
+        d = self.pdir(pid)
+        answers = read_json(d / "answers.json", {})
+        cur = answers.get(qid, {})
+        if body.get("revision", cur.get("revision", 0)) != cur.get("revision", 0):
+            raise HttpError(409, "This answer changed on another device. Review both versions.")
+        question = next((q for q in self._data(pid, meta["version"])["questions"] if q["id"] == qid), {})
+        if body.get("via") == "accept-all" and not batch_safe(question):
+            raise HttpError(400, "This decision requires an individual answer")
+        choice = body.get("choice", cur.get("choice"))
+        note = body.get("note", cur.get("note", ""))
+        images = body.get("images", cur.get("images", []))
+        if choice is not None and (not isinstance(choice, str) or len(choice) > 500):
+            raise HttpError(400, "Bad field choice")
+        if not isinstance(note, str) or len(note) > 20000:
+            raise HttpError(400, "Bad field note")
+        if not isinstance(images, list) or len(images) > 30 or not all(
+                isinstance(u, str) and UID_RE.fullmatch(u) and (d / "uploads" / u).is_file() for u in images):
+            raise HttpError(400, "Bad field images (ids of uploaded files are required)")
+        ans: dict[str, Any] = {"note": note, "images": images, "at": now_iso()}
+        if qid != "_general":
+            if body.get("custom") is True:
+                if not note.strip():
+                    raise HttpError(400, "A custom answer needs text")
+                ans.update({"custom": True, "choice": ""})
+            else:
+                ans = {"choice": choice, **self._structured(body, cur), **ans}
+            if "via" in body:
+                if body["via"] not in (None, "accept-all"):
+                    raise HttpError(400, "Bad field via")
+                if body["via"]:
+                    ans["via"] = body["via"]
+            elif "choice" not in body and cur.get("via"):
+                ans["via"] = cur["via"]
+        ans["revision"] = cur.get("revision", 0) + 1
+        meta["sequence"] = meta.get("sequence", 0) + 1
+        answers[qid] = ans
+        write_json(d / "answers.json", answers)
+        self._touch(pid, meta)
+        return ans
 
     @staticmethod
     def _structured(body: dict, cur: dict) -> dict:
@@ -842,11 +1193,7 @@ class Store:
             notes = read_json(d / "notes.json", [])
             drawing = target.get("drawing")
             if drawing:
-                if not (d / "uploads" / drawing).is_file():
-                    raise HttpError(400, "Drawing not found")
-                if (any(n["target"].get("drawing") == drawing for n in notes)
-                        or any(drawing in a.get("images", []) for a in read_json(d / "answers.json", {}).values())):
-                    raise HttpError(400, "Upload a separate copy for the note")
+                self._own_drawing(d, drawing)
             note = {"id": secrets.token_hex(6), "target": target, "label": label, "text": text, "at": now_iso()}
             if ask:  # the note text is the first message of its mini-thread (`first`: shown once, as the note text)
                 meta["asks"] = meta.get("asks", 0) + 1
@@ -858,6 +1205,71 @@ class Store:
             self._touch(pid, meta)
             page.cond.notify_all()
             return note
+
+    @staticmethod
+    def _drawings(d: Path) -> set[str]:
+        """Uploads that belong to notes and chat messages."""
+        chat = read_json(d / "chat.json", [])
+        targets = [n.get("target") or {} for n in read_json(d / "notes.json", []) + chat]
+        return {t["drawing"] for t in targets if t.get("drawing")} | {u for m in chat for u in m.get("images") or []}
+
+    def _own_drawing(self, d: Path, drawing: str) -> None:
+        """A note or a chat message owns its drawing: the upload exists and nothing else uses it."""
+        if not (d / "uploads" / drawing).is_file():
+            raise HttpError(400, "Drawing not found")
+        if drawing in self._drawings(d) or any(
+                drawing in a.get("images", []) for a in read_json(d / "answers.json", {}).values()):
+            raise HttpError(400, "Upload a separate copy for the note")
+
+    def add_chat(self, pid: str, body: Any, who: str) -> dict:
+        """A message in the page chat. Every message of the user is a question to the waiting session;
+        `target` (optional) is the place on the page it is about, `images` (optional) are ids of his uploads:
+        with a picture the text may be empty."""
+        if not isinstance(body, dict):
+            raise HttpError(400, "The request body must be an object")
+        user = who == "user"
+        images = body.get("images", []) if user else []
+        if not isinstance(images, list) or len(images) > CHAT_IMAGES or not all(
+                isinstance(u, str) and UID_RE.fullmatch(u) for u in images) or len(set(images)) != len(images):
+            raise HttpError(400, "Bad images field (up to %d ids of uploaded files)" % CHAT_IMAGES)
+        text = body.get("text", "" if images else None)
+        if not isinstance(text, str) or not (text.strip() or images) or len(text) > MSG_MAX:
+            raise HttpError(400, "Bad message text")
+        target = self._clean_target(body["target"]) if user and body.get("target") is not None else None
+        label = body.get("label") if user else None
+        if label not in LABELS:
+            raise HttpError(400, "Bad label")
+        page = self.page(pid)
+        with page.cond:
+            meta = self._meta(pid)
+            self._writable(meta)
+            if not meta.get("decisions"):
+                raise HttpError(409, NO_CHAT)
+            d = self.pdir(pid)
+            chat = read_json(d / "chat.json", [])
+            if len(chat) >= CHAT_MAX:
+                raise HttpError(409, "The chat already has %d messages. Continue in the chat with the agent." % CHAT_MAX)
+            drawing = target.get("drawing") if target else None
+            if drawing in images:
+                raise HttpError(400, "Upload a separate copy for the note")
+            for uid in [drawing, *images] if drawing else images:
+                self._own_drawing(d, uid)
+            msg: dict[str, Any] = {"id": secrets.token_hex(4), "who": who, "text": text.strip(), "at": now_iso()}
+            if target:
+                msg["target"] = target
+            if label:
+                msg["label"] = label
+            if images:
+                msg["images"] = images
+            if user:
+                meta["asks"] = meta.get("asks", 0) + 1
+                msg["ask"] = meta["asks"]
+            chat.append(msg)
+            write_json(d / "chat.json", chat)
+            meta["rev"] = meta.get("rev", 0) + 1
+            self._touch(pid, meta)
+            page.cond.notify_all()
+            return msg
 
     def add_message(self, pid: str, nid: str, body: Any, who: str) -> dict:
         """A message in the mini-thread of a note. who: "user" (browser, optional `ask`) or "claude" (agent)."""
@@ -977,8 +1389,10 @@ class Store:
         with page.cond:
             meta = self._meta(pid)
             self._writable(meta)
-            if any(uid == n["target"].get("drawing") for n in read_json(self.pdir(pid) / "notes.json", [])):
+            if uid in self._drawings(self.pdir(pid)):
                 raise HttpError(409, "Drawing belongs to a note")
+            if self.modern(pid):
+                return self._pilot_delete_upload(page, pid, uid)
             if not UID_RE.fullmatch(uid) or not (self.pdir(pid) / "uploads" / uid).is_file():
                 raise HttpError(404, "File not found")
             d = self.pdir(pid)
@@ -994,12 +1408,42 @@ class Store:
                 write_json(d / "answers.json", answers)
             return {"ok": True}
 
+    def _pilot_delete_upload(self, page: Page, pid: str, uid: str) -> dict:
+        """Caller holds the page lock and has checked the editor version."""
+        meta = self._meta(pid)
+        self._writable(meta)
+        if not UID_RE.fullmatch(uid) or not (self.pdir(pid) / "uploads" / uid).is_file():
+            raise HttpError(404, "File not found")
+        d = self.pdir(pid)
+        retained = read_json(d / "submitted.json", {}).get("answers", {})
+        if any(uid in a.get("images", []) for a in retained.values()):
+            raise HttpError(409, "This file is part of a submitted answer")
+        for old in (d / "versions").glob("*.answers.json"):
+            if any(uid in a.get("images", []) for a in read_json(old, {}).values()):
+                raise HttpError(409, "This file is part of the version history")
+        (d / "uploads" / uid).unlink()
+        (d / "uploads" / f"{uid}.json").unlink(missing_ok=True)
+        answers = read_json(d / "answers.json", {})
+        changed = False
+        for a in answers.values():
+            if uid in a.get("images", []):
+                a["images"] = [u for u in a["images"] if u != uid]
+                a["revision"] = a.get("revision", 0) + 1
+                changed = True
+        if changed:
+            write_json(d / "answers.json", answers)
+            meta["sequence"] = meta.get("sequence", 0) + 1
+            self._touch(pid, meta)
+        return {"ok": True}
+
     def mark_done(self, pid: str, body: Any = None) -> dict:
         """A "Done" press, or "Show more" for one question (`again`: question id, `text`: what to change):
         both wake the waiting session the same way."""
         body = body if isinstance(body, dict) else {}
         page = self.page(pid)
         with page.cond:
+            if self.modern(pid):
+                return self._pilot_mark_done(page, pid, body)
             meta = self._meta(pid)
             self._writable(meta)
             d = self.pdir(pid)
@@ -1021,6 +1465,62 @@ class Store:
             self._touch(pid, meta)
             page.cond.notify_all()
             return {"done": done}
+
+    def _pilot_mark_done(self, page: Page, pid: str, body: Any = None) -> dict:
+        """Caller holds the page lock and has checked the editor version."""
+        meta = self._meta(pid)
+        self._writable(meta)
+        d = self.pdir(pid)
+        answered, total = self._counts(pid, meta)
+        done = read_json(d / "done.json", [])
+        ev: dict[str, Any] = {"at": now_iso(), "answered": answered, "total": total, "version": meta["version"]}
+        if body.get("again") is not None:
+            q = next((q for q in self._data(pid, meta["version"]).get("questions", [])
+                      if isinstance(q, dict) and q.get("id") == body["again"]), None)
+            if not q or not q.get("again"):
+                raise HttpError(400, "This question has no \"Show more\" button")
+            text = body.get("text", "")
+            if not isinstance(text, str) or len(text) > 5000:
+                raise HttpError(400, "Bad field text")
+            ratings = read_json(d / "answers.json", {}).get(q["id"], {}).get("ratings", {})
+            ev.update({"again": q["id"], "text": text, "feedback": {"ratings": ratings}, "answered": 0})
+        if body.get("version", meta["version"]) != meta["version"]:
+            raise HttpError(409, "The question changed. Review the latest version.")
+        if "again" not in ev:
+            answers = read_json(d / "answers.json", {})
+            revisions = {k: a.get("revision", 0) for k, a in answers.items()}
+            if body.get("revisions", revisions) != revisions:
+                raise HttpError(409, "Answers changed since review. Check your answers again.")
+            if not answered or answered < total:
+                raise HttpError(400, "Complete the unanswered questions before sending")
+            for q in self._data(pid, meta["version"])["questions"]:
+                a = answers.get(q["id"], {})
+                if needs_review(q) and (a.get("via") == "accept-all" or not (a.get("choice") or a.get("note", "").strip())):
+                    raise HttpError(400, "An individual decision is required")
+                if q.get("type") == "multi" and a.get("choices") and len(a["choices"]) < q.get("min", 0):
+                    raise HttpError(400, "Select more options")
+                if a.get("custom"):
+                    continue
+                if q.get("type") == "triage" and a.get("items") and any(
+                        not a["items"].get(it["id"], {}).get("verdict") for it in q["items"]):
+                    raise HttpError(400, "Finish reviewing each item")
+                picked = a.get("choices", []) if q.get("type") == "multi" else [a.get("choice")]
+                if any("input" in o and o["label"] in picked and not a.get("inputs", {}).get(o["label"], "").strip()
+                       for o in q.get("options", [])):
+                    raise HttpError(400, "Add text to the selected option")
+            write_json(d / "submitted.json", {"version": meta["version"], "answers": answers})
+        ev.update(ordinal=len(done) + 1, sequence=meta.get("sequence", 0))
+        done.append(ev)
+        write_json(d / "done.json", done)
+        meta["seen_version"] = meta["version"]
+        self._touch(pid, meta)
+        page.cond.notify_all()
+        if "again" not in ev and body.get("suggest_memory") is True:
+            try:
+                self.suggest(pid, meta, self._data(pid, meta["version"]), answers)
+            except OSError:
+                sys.stderr.write("Unable to save memory suggestions\n")
+        return {"done": done}
 
     def mark_seen(self, pid: str) -> dict:
         page = self.page(pid)
@@ -1045,6 +1545,7 @@ class Store:
 
 
 ROUTES_AGENT = [
+    ("GET", r"/api/agent/preferences", "get_preferences"),
     ("GET", r"/api/agent/pages", "a_list"),
     ("POST", r"/api/agent/pages", "a_publish"),
     ("GET", r"/api/agent/pages/(?P<pid>[^/]+)/answers", "a_answers"),
@@ -1056,6 +1557,16 @@ ROUTES_AGENT = [
     ("DELETE", r"/api/agent/pages/(?P<pid>[^/]+)", "a_delete"),
 ]
 ROUTES_BROWSER = [
+    ("GET", r"/api/memory", "b_memory"),
+    ("POST", r"/api/memory", "b_change_memory"),
+    ("GET", r"/api/preferences", "get_preferences"),
+    ("PUT", r"/api/preferences", "set_preferences"),
+    ("PUT", r"/api/editor", "b_editor"),
+    ("POST", r"/api/demo", "b_demo"),
+    ("GET", r"/api/pages/(?P<pid>[^/]+)/export", "b_export"),
+    ("POST", r"/api/pages/(?P<pid>[^/]+)/archive", "a_archive"),
+    ("POST", r"/api/pages/(?P<pid>[^/]+)/reopen", "a_reopen"),
+    ("GET", r"/decisions/(?P<name>[^/]+)", "b_decisions_static"),
     ("GET", r"/", "b_inbox"),
     ("GET", r"/api/pages", "b_list"),
     ("GET", r"/p/(?P<pid>[^/]+)", "b_page"),
@@ -1066,6 +1577,7 @@ ROUTES_BROWSER = [
     ("POST", r"/api/pages/(?P<pid>[^/]+)/notes", "b_note_add"),
     ("DELETE", r"/api/pages/(?P<pid>[^/]+)/notes/(?P<nid>[^/]+)", "b_note_del"),
     ("POST", r"/api/pages/(?P<pid>[^/]+)/notes/(?P<nid>[^/]+)/messages", "b_message"),
+    ("POST", r"/api/pages/(?P<pid>[^/]+)/chat", "b_chat"),
     ("GET", r"/api/pages/(?P<pid>[^/]+)/events", "b_events"),
     ("POST", r"/api/pages/(?P<pid>[^/]+)/uploads", "b_upload_add"),
     ("GET", r"/api/pages/(?P<pid>[^/]+)/uploads/(?P<uid>[^/]+)", "b_upload_get"),
@@ -1131,15 +1643,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self, method: str, path: str) -> None:
         if method == "GET" and path in ("/healthz", "/api/agent/health"):
-            return self.send_json(200, {"ok": True, "version": VERSION})
+            return self.send_json(200, {"ok": True, "version": VERSION, "editor": "decisions-1.6" if self.store.enabled() else "classic"})
         if method == "GET" and path == "/favicon.ico":  # public like /healthz: keeps browser noise out of the logs
             self.send_response(204)
             self.send_header("Cache-Control", "public, max-age=86400")
             self.send_header("Connection", "close")
             return self.end_headers()
         agent = path.startswith("/api/agent/")
+        self.limited = None  # the name of an agent whose key opens only its own pages
         if agent:
-            self._auth_agent()
+            self.limited = self._auth_agent()
             table = ROUTES_AGENT
         else:
             self.user = self._auth_browser(method)
@@ -1150,22 +1663,36 @@ class Handler(BaseHTTPRequestHandler):
             if mt:
                 allowed = True
                 if m == method:
-                    return getattr(self, handler)(**mt.groupdict())
+                    params = mt.groupdict()
+                    if self.limited and "pid" in params:
+                        self._own_page(params["pid"])
+                    return getattr(self, handler)(**params)
         raise HttpError(405 if allowed else 404, "Method not supported" if allowed else "Not found")
 
     # ----- auth -----
-    def _auth_agent(self) -> None:
-        key = b""
-        kf = self.server.key_file
-        if kf:
+    def _auth_agent(self) -> str | None:
+        """None: the main key, every page. A name: a limited key, only the pages published with it."""
+        def read(path: str | None) -> bytes:
             try:
-                key = Path(kf).read_bytes().strip()
+                return Path(path).read_bytes().strip() if path else b""
             except OSError:
-                key = b""
+                return b""
         header = self.headers.get("Authorization", "")
         got = header[7:].strip().encode("utf-8", "replace") if header[:7].lower() == "bearer " else b""
+        # Limited keys first: should one file ever hold the main key too, the smaller right wins.
+        for name, path in self.server.limited_keys.items():
+            key = read(path)
+            if key and hmac.compare_digest(got, key):
+                return name
+        key = read(self.server.key_file)
         if not key or not hmac.compare_digest(got, key):
             raise HttpError(401, "An agent key is required")
+        return None
+
+    def _own_page(self, pid: str) -> None:
+        """A foreign page looks exactly like a missing one."""
+        if self.store._meta(pid).get("agent") != self.limited:
+            raise HttpError(404, "Page not found")
 
     def _auth_browser(self, method: str) -> str:
         srv = self.server
@@ -1261,13 +1788,107 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.store
 
     def a_publish(self) -> None:
-        self.send_json(200, self.store.publish(self.read_json(AGENT_LIMIT)))
+        body = self.read_json(AGENT_LIMIT)
+        omitted = []
+        if isinstance(body, dict):
+            body.pop("_screened", None)
+            data = body.get("data")
+            if isinstance(data, dict):
+                data.pop("skipped", None)
+            # Screening answers with remembered decisions of the project: not for a limited key.
+            if "id" not in body and body.get("screen") is True and self.store.enabled() and not self.limited:
+                images = body.get("images") or {}
+                self.store._validate(data, set(images) if isinstance(images, dict) else set())
+                omitted = self.store.screen(data)
+                if not data["questions"]:
+                    self.send_json(200, {"omitted": omitted, "no_page": True})
+                    return
+                if omitted:
+                    body["_screened"] = omitted
+        result = self.store.publish(body, agent=self.limited)
+        if omitted:
+            result["omitted"] = omitted
+        self.send_json(200, result)
+
+    def b_editor(self):
+        data = self.read_json(128)
+        if not isinstance(data,dict) or not isinstance(data.get("enabled"),bool):
+            raise HttpError(400, "Choose an editor")
+        with self.store.settings_lock:
+            write_json(self.store.root / "editor.json", {"enabled":data["enabled"]})
+        self.send_json(200, {"enabled":self.store.enabled()})
+
+    def get_preferences(self) -> None:
+        # A limited key gets the general settings only: a project's memory holds decisions made elsewhere.
+        project = "" if self.limited else self._q("project", "").strip()
+        prefs = self.store.preferences(project)
+        prefs["memory"] = [r["text"] for r in self.store.memory()
+                           if project and r["project"] == project and r["status"] == "active"]
+        prefs["pilot"] = self.store.enabled()
+        if self.path.startswith("/api/agent/") and not prefs["pilot"]:
+            prefs = {"pilot": False}
+        self.send_json(200, prefs)
+
+    def b_memory(self):
+        self.send_json(200, {"items": self.store.memory()})
+
+    def b_change_memory(self):
+        change = self.read_json(8000)
+        if not isinstance(change, dict):
+            raise HttpError(400, "Invalid memory change")
+        self.send_json(200, {"items": self.store.memory(change)})
+
+    def set_preferences(self) -> None:
+        self.send_json(200, self.store.preferences(self._q("project", ""), self.read_json(20000)))
+
+    def b_export(self, pid: str) -> None:
+        buf = io.BytesIO()
+        with self.store.page(pid).cond, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            root = self.store.pdir(pid)
+            files = [p for p in root.rglob("*") if p.is_file() and not p.is_symlink() and not p.name.startswith(".")]
+            if sum(p.stat().st_size for p in files) > 64 * 1024 * 1024:
+                raise HttpError(413, "Contact your host to export pages larger than 64 MB")
+            for path in files:
+                archive.write(path, str(path.relative_to(root)))
+        self._send(200, buf.getvalue(), "application/zip", {"Content-Disposition": f'attachment; filename="{pid}.zip"',
+                                                           "Cache-Control": "no-store"})
+
+    def b_demo(self) -> None:
+        if __package__:
+            from .demo import example
+        else:
+            from demo import example
+        result = self.store.publish(example())
+        with self.store.page(result["id"]).cond:
+            meta = self.store._meta(result["id"])
+            meta["demo"] = True
+            self.store._save_meta(result["id"], meta)
+        self.send_json(200, result)
+
+    def _decisions_web(self, name, mime, headers):
+        raw = (self.server.web_dir.parent / "decisions" / name).read_bytes()
+        self._send(200, raw, mime, headers)
+
+    def b_decisions_static(self, name):
+        allowed = {"app.js", "common.js", "inbox.js", "product.css", "app.css",
+                   "icon.svg", "icon-192.png", "icon-512.png", "manifest.json"}
+        if name not in allowed:
+            raise HttpError(404, "Not found")
+        mime = {"js":"text/javascript", "css":"text/css", "svg":"image/svg+xml",
+                "png":"image/png", "json":"application/json"}[name.split(".")[-1]]
+        self._decisions_web(name, mime, {"Cache-Control":"no-cache"})
 
     def a_list(self) -> None:
         status = self._q("status", "open")
         if status not in ("open", "archived", "all"):
             raise HttpError(400, "status: open, archived or all")
-        self.send_json(200, {"pages": self.store.list_pages(status)})
+        rows = self.store.list_pages(status)
+        if self.limited:
+            rows = [r for r in rows if self.store._meta(r["id"]).get("agent") == self.limited]
+        for row in rows:
+            if row["decisions"] and row["delivery"] == "draft":
+                row["answered"] = 0
+        self.send_json(200, {"pages": rows})
 
     def a_answers(self, pid: str) -> None:
         reader = self._reader()
@@ -1280,6 +1901,14 @@ class Handler(BaseHTTPRequestHandler):
         return r if re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", r) else None
 
     def a_upload(self, pid: str, uid: str) -> None:
+        if self.store.modern(pid):
+            with self.store.page(pid).cond:
+                submitted = self.store.agent_answers(pid, peek=True)
+                if not (any(uid in a.get("images", []) for a in submitted["answers"].values())
+                        or uid in self.store._drawings(self.store.pdir(pid))):
+                    raise HttpError(404, "The attachment was not sent")
+                raw, ctype = self.store.get_upload(pid, uid)
+            return self._file(raw, ctype)
         raw, ctype = self.store.get_upload(pid, uid)
         self._file(raw, ctype)
 
@@ -1301,6 +1930,8 @@ class Handler(BaseHTTPRequestHandler):
     def a_message(self, pid: str, nid: str) -> None:
         if not NID_RE.fullmatch(nid):
             raise HttpError(404, "Note not found")
+        if nid == CHAT_ID:
+            return self.send_json(200, self.store.add_chat(pid, self.read_json(), "claude"))
         self.send_json(200, self.store.add_message(pid, nid, self.read_json(), "claude"))
 
     def a_archive(self, pid: str) -> None:
@@ -1314,12 +1945,17 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----- browser handlers -----
     def b_inbox(self) -> None:
+        # ?pilot=1 exposes settings to the authenticated owner. Only PUT can change mode.
+        if self.store.pilot and (self.store.enabled() or self._q("pilot") == "1"):
+            return self._decisions_web("inbox.html", "text/html; charset=utf-8", HTML_HEADERS)
         self._web("inbox.html", "text/html; charset=utf-8",
                   HTML_HEADERS)
 
     def b_page(self, pid: str) -> None:
         if not self.store.exists(pid):
             raise HttpError(404, "Page not found")
+        if self.store.modern(pid):
+            return self._decisions_web("page.html", "text/html; charset=utf-8", HTML_HEADERS)
         self._web("page.html", "text/html; charset=utf-8",
                   HTML_HEADERS)
 
@@ -1374,6 +2010,9 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(404, "Note not found")
         self.send_json(200, self.store.add_message(pid, nid, self.read_json(), "user"))
 
+    def b_chat(self, pid: str) -> None:
+        self.send_json(200, self.store.add_chat(pid, self.read_json(), "user"))
+
     def b_events(self, pid: str) -> None:
         timeout = self._timeout(40.0)
         self.send_json(200, self.store.events(pid, self._int("since", 0) or 0, timeout))
@@ -1407,12 +2046,13 @@ class NodServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, addr: tuple[str, int], store: Store, *, users: set[str], origin: str, key_file: str | None,
-                 trust_proxy: bool = False, dev: bool = False, web_dir: Path | None = None, log: bool = True):
+                 limited_keys: dict[str, str] | None = None, trust_proxy: bool = False, dev: bool = False, web_dir: Path | None = None, log: bool = True):
         super().__init__(addr, Handler)
         self.store = store
         self.users = users
         self.origin = origin
         self.key_file = key_file
+        self.limited_keys = dict(limited_keys or {})
         self.trust_proxy = trust_proxy
         self.dev = dev
         self.web_dir = Path(web_dir) if web_dir else Path(__file__).resolve().parent / "web"
@@ -1450,20 +2090,34 @@ def housekeeping(store: Store, retention_days: float = RETENTION_DAYS, interval:
             traceback.print_exc(file=sys.stderr)
 
 
+def parse_limited_keys(text: str) -> dict[str, str]:
+    """"helper=/secrets/helper-key,x=/path" → {name: key file}. A bad entry stops the start: a typo must not go unnoticed."""
+    out = {}
+    for part in filter(None, (p.strip() for p in text.split(","))):
+        name, sep, path = part.partition("=")
+        if not sep or not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", name) or not path or name in out:
+            raise SystemExit("NOD_LIMITED_KEYS: expected name=/path/to/key, comma-separated")
+        out[name] = path
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="nod: decision pages service")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8791)
     ap.add_argument("--trust-proxy", action="store_true", help="trust X-User set by the forward-auth proxy")
     ap.add_argument("--dev", action="store_true", help="no proxy: user is fixed, Origin is not checked")
+    ap.add_argument("--classic", action="store_true", help="use classic inbox and editor for new pages")
     a = ap.parse_args(argv)
     env = os.environ
     users = {u.strip() for u in env.get("NOD_USERS", "owner").split(",") if u.strip()}
     local = "http://127.0.0.1:%d" % a.port
     store = Store(Path(env.get("NOD_DATA", "data")), env.get("NOD_PUBLIC_URL", local),
                   owner=sorted(users)[0] if users else "owner")
+    store.pilot = not a.classic
     srv = NodServer((a.host, a.port), store, users=users, origin=env.get("NOD_ORIGIN", local),
-                    key_file=env.get("NOD_KEY_FILE") or None, trust_proxy=a.trust_proxy, dev=a.dev)
+                    key_file=env.get("NOD_KEY_FILE") or None,
+                    limited_keys=parse_limited_keys(env.get("NOD_LIMITED_KEYS", "")), trust_proxy=a.trust_proxy, dev=a.dev)
     threading.Thread(target=housekeeping, args=(store,), daemon=True).start()
 
     def on_signal(signum: int, frame: Any) -> None:
